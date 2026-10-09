@@ -1,0 +1,497 @@
+#include "BSP_FDCAN.h"
+
+extern FDCAN_HandleTypeDef hfdcan1;
+extern FDCAN_HandleTypeDef hfdcan2;
+extern FDCAN_HandleTypeDef hfdcan3;
+
+static void motor_heart_beat(void *motor);
+static void motor_clear_cnt(void *motor);
+static void btb_heart_beat(void *btb);
+static void btb_clear_cnt(void *btb);
+static void get_motor_measure_dji(motor_measure_t *motor, const uint8_t data[8]);
+static void get_motor_measure_dm(motor_measure_t *motor, const uint8_t data[8]);
+static void update_loader_round(motor_measure_t *motor);
+static void fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, const uint8_t data[8]);
+
+motor_measure_t gimbal_motor[2] = {
+    /* No feedback has arrived at boot, so keep the gimbal inhibited until it does. */
+    [0] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
+    [1] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
+};
+
+motor_measure_t shooter_motor[3] = {
+    [0] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .offline_max_cnt = FDCAN_OFFLINE_MAX},
+    [1] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .offline_max_cnt = FDCAN_OFFLINE_MAX},
+    [2] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .offline_max_cnt = FDCAN_OFFLINE_MAX},
+};
+
+BTB_Message_struct BTB_Message = {
+    .heart_beat = btb_heart_beat,
+    .clear_cnt = btb_clear_cnt,
+    .offline_max_cnt = FDCAN_OFFLINE_MAX,
+};
+
+FDCAN_TxHeaderTypeDef hTxHeader;
+volatile uint32_t g_fdcan_tx_ok_count;
+volatile uint32_t g_fdcan_tx_error_count;
+volatile uint32_t g_fdcan_tx_last_error_id;
+volatile HAL_StatusTypeDef g_fdcan_tx_last_status;
+static uint8_t btb_bullet_speed_seq_initialized;
+static uint8_t btb_bullet_speed_seq;
+
+static void motor_heart_beat(void *motor)
+{
+    motor_measure_t *m = (motor_measure_t *)motor;
+
+    m->offline_cnt++;
+    if (m->offline_cnt > m->offline_max_cnt) {
+        m->offline_cnt = m->offline_max_cnt;
+        m->init_flag = 1;
+    }
+}
+
+static void motor_clear_cnt(void *motor)
+{
+    motor_measure_t *m = (motor_measure_t *)motor;
+
+    m->offline_cnt = 0;
+    m->init_flag = 0;
+}
+
+void motor_heart_beat_func(void *motor)
+{
+    motor_heart_beat(motor);
+}
+
+static void btb_heart_beat(void *btb)
+{
+    BTB_Message_struct *msg = (BTB_Message_struct *)btb;
+
+    msg->offline_cnt++;
+    if (msg->offline_cnt > msg->offline_max_cnt) {
+        msg->offline_cnt = msg->offline_max_cnt;
+        msg->init_flag = 1;
+    }
+}
+
+static void btb_clear_cnt(void *btb)
+{
+    BTB_Message_struct *msg = (BTB_Message_struct *)btb;
+
+    msg->offline_cnt = 0;
+    msg->init_flag = 0;
+}
+
+void BTB_judge_heart_beat(BTB_Message_struct *btb)
+{
+    btb_heart_beat(btb);
+}
+
+void BTB_judge_clear_cnt(BTB_Message_struct *btb)
+{
+    btb_clear_cnt(btb);
+}
+
+static void get_motor_measure_dji(motor_measure_t *motor, const uint8_t data[8])
+{
+    motor->last_ecd = motor->ecd;
+    motor->ecd = (uint16_t)((uint16_t)data[0] << 8 | data[1]);
+    motor->speed_rpm = (int16_t)((uint16_t)data[2] << 8 | data[3]);
+    motor->given_current = (int16_t)((uint16_t)data[4] << 8 | data[5]);
+    motor->temperate = data[6];
+    motor->ERR = data[7];
+}
+
+static void get_motor_measure_dm(motor_measure_t *motor, const uint8_t data[8])
+{
+    motor->ID = data[0] & 0x0Fu;
+    motor->ERR = (data[0] >> 4) & 0x0Fu;
+    motor->raw_ecd = (uint16_t)((uint16_t)data[1] << 8 | data[2]);
+    motor->DM_ecd = (fp32)motor->raw_ecd / 65536.0f * 12.56638f - 6.28319f;
+    motor->DM_speed_rpm = (fp32)((uint16_t)data[3] << 4 | (data[4] >> 4)) / 4096.0f * 60.0f - 30.0f;
+    motor->Torque = (fp32)(((uint16_t)(data[4] & 0x0Fu) << 8) | data[5]) / 4096.0f * 20.0f - 10.0f;
+    motor->T_MOS = data[6];
+    motor->T_Rotor = data[7];
+}
+
+static void update_loader_round(motor_measure_t *motor)
+{
+    int16_t delta = (int16_t)(motor->ecd - motor->last_ecd);
+
+    if (delta < -(int16_t)HALF_ECD_RANGE) {
+        motor->flag++;
+    } else if (delta > (int16_t)HALF_ECD_RANGE) {
+        motor->flag--;
+    }
+
+    if (motor->flag >= 36) {
+        motor->flag -= 36;
+    } else if (motor->flag < 0) {
+        motor->flag += 36;
+    }
+
+    motor->flag_ecd = (int32_t)motor->flag * (int32_t)ECD_RANGE + motor->ecd;
+}
+
+void FDCAN_filter_Init(void)
+{
+    FDCAN_FilterTypeDef filter = {0};
+
+    filter.IdType = FDCAN_STANDARD_ID;
+    filter.FilterIndex = 0;
+    filter.FilterType = FDCAN_FILTER_MASK;
+    filter.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+    filter.FilterID1 = 0x00;
+    filter.FilterID2 = 0x00;
+
+    HAL_FDCAN_ConfigFilter(&hfdcan1, &filter);
+    HAL_FDCAN_ConfigGlobalFilter(&hfdcan1,
+                                 FDCAN_REJECT, FDCAN_REJECT,
+                                 FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE);
+    HAL_FDCAN_ActivateNotification(&hfdcan1, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
+    HAL_FDCAN_Start(&hfdcan1);
+
+    filter.FilterIndex = 0;
+    HAL_FDCAN_ConfigFilter(&hfdcan2, &filter);
+    HAL_FDCAN_ConfigGlobalFilter(&hfdcan2,
+                                 FDCAN_REJECT, FDCAN_REJECT,
+                                 FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE);
+    HAL_FDCAN_ActivateNotification(&hfdcan2, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
+    HAL_FDCAN_Start(&hfdcan2);
+
+    filter.FilterIndex = 0;
+    HAL_FDCAN_ConfigFilter(&hfdcan3, &filter);
+    HAL_FDCAN_ConfigGlobalFilter(&hfdcan3,
+                                 FDCAN_REJECT, FDCAN_REJECT,
+                                 FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE);
+    HAL_FDCAN_ActivateNotification(&hfdcan3, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
+    HAL_FDCAN_Start(&hfdcan3);
+}
+
+void CAN_TX_init(FDCAN_TxHeaderTypeDef *tx_header)
+{
+    tx_header->IdType = FDCAN_STANDARD_ID;
+    tx_header->TxFrameType = FDCAN_DATA_FRAME;
+    tx_header->DataLength = FDCAN_DLC_BYTES_8;
+    tx_header->ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+    tx_header->BitRateSwitch = FDCAN_BRS_OFF;
+    tx_header->FDFormat = FDCAN_CLASSIC_CAN;
+    tx_header->TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+    tx_header->MessageMarker = 0;
+}
+
+void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
+{
+    FDCAN_RxHeaderTypeDef rx_header;
+    uint8_t rx_data[8];
+    (void)RxFifo0ITs;
+
+    while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) > 0) {
+        HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx_header, rx_data);
+
+        if (hfdcan->Instance == FDCAN1) {
+            switch (rx_header.Identifier) {
+            case CAN1_BTB_RX_ID:
+            {
+                uint8_t bullet_speed_seq =
+                    (uint8_t)((rx_data[0] & BTB_BULLET_SPEED_SEQ_MASK) != 0u);
+
+                BTB_Message.ShootSpeed_limit = (char)((rx_data[0] >> 2) & 0x3Fu);
+                BTB_Message.HP_state = (rx_data[0] & 0x01u) != 0u;
+                BTB_Message.ChassisPower_limit = (rx_data[1] >> 4) & 0x0Fu;
+                BTB_Message.colour = (rx_data[1] & 0x08u) != 0u;
+                BTB_Message.self_ID = rx_data[1] & 0x07u;
+                BTB_Message.BulletSpeed = (fp32)rx_data[2] / 10.0f + 10.0f;
+                BTB_Message.bullet_speed_seq = bullet_speed_seq;
+                if (btb_bullet_speed_seq_initialized != 0u &&
+                    bullet_speed_seq != btb_bullet_speed_seq) {
+                    BTB_Message.bullet_speed_updated = true;
+                }
+                btb_bullet_speed_seq = bullet_speed_seq;
+                btb_bullet_speed_seq_initialized = 1u;
+                BTB_Message.Shoot_Heat_flag = (rx_data[3] & 0x01u) != 0u;
+                BTB_Message.v_power_flag = (rx_data[4] & 0x01u) != 0u;
+                BTB_Message.robot_level = rx_data[5];
+                BTB_Message.K_chassis = 1.0f;
+                BTB_Message.outpost_state = false;
+                BTB_Message.shoot_heat_limit = (uint16_t)((rx_data[3] >> 1) & 0x3Fu) * 10u;
+                BTB_Message.cooling_value = (uint8_t)(((rx_data[4] >> 1) & 0x3Fu) * 5u);
+                BTB_Message.calories = (uint16_t)((uint16_t)rx_data[6] << 8 | rx_data[7]);
+                btb_clear_cnt(&BTB_Message);
+                break;
+            }
+
+            case CAN1_DM_PITCH_RX_ID:
+                get_motor_measure_dm(&gimbal_motor[0], rx_data);
+                motor_clear_cnt(&gimbal_motor[0]);
+                break;
+
+            case CAN1_DM_YAW_RX_ID:
+                get_motor_measure_dm(&gimbal_motor[1], rx_data);
+                motor_clear_cnt(&gimbal_motor[1]);
+                break;
+
+            case CAN1_LOADER_RX_ID:
+                get_motor_measure_dji(&shooter_motor[0], rx_data);
+                update_loader_round(&shooter_motor[0]);
+                motor_clear_cnt(&shooter_motor[0]);
+                break;
+
+            default:
+                break;
+            }
+        } else if (hfdcan->Instance == FDCAN2) {
+            switch (rx_header.Identifier) {
+            case CAN2_FRIC_RIGHT_RX_ID:
+                get_motor_measure_dji(&shooter_motor[1], rx_data);
+                motor_clear_cnt(&shooter_motor[1]);
+                break;
+
+            case CAN2_FRIC_LEFT_RX_ID:
+                get_motor_measure_dji(&shooter_motor[2], rx_data);
+                motor_clear_cnt(&shooter_motor[2]);
+                break;
+
+            default:
+                break;
+            }
+        } else if (hfdcan->Instance == FDCAN3) {
+            switch (rx_header.Identifier) {
+            case CAN3_DM_PITCH_RX_ID:
+                get_motor_measure_dm(&gimbal_motor[0], rx_data);
+                motor_clear_cnt(&gimbal_motor[0]);
+                break;
+
+            default:
+                break;
+            }
+        }
+    }
+
+    HAL_FDCAN_ActivateNotification(hfdcan, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
+}
+
+static void fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, const uint8_t data[8])
+{
+    FDCAN_TxHeaderTypeDef tx_header = hTxHeader;
+    HAL_StatusTypeDef status;
+
+    tx_header.Identifier = id;
+    status = HAL_FDCAN_AddMessageToTxFifoQ(hfdcan, &tx_header, (uint8_t *)data);
+    g_fdcan_tx_last_status = status;
+    if (status == HAL_OK) {
+        g_fdcan_tx_ok_count++;
+    } else {
+        g_fdcan_tx_error_count++;
+        g_fdcan_tx_last_error_id = id;
+    }
+}
+
+void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *hfdcan, uint32_t id)
+{
+    const uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC};
+    fdcan_send(id, hfdcan, data);
+}
+
+void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *hfdcan, uint32_t id)
+{
+    const uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFD};
+    fdcan_send(id, hfdcan, data);
+}
+
+void CAN_cmd_dm_clear_error(FDCAN_HandleTypeDef *hfdcan, uint32_t id)
+{
+    const uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB};
+    fdcan_send(id, hfdcan, data);
+}
+
+void CAN_cmd_dm_pos_speed(FDCAN_HandleTypeDef *hfdcan, uint32_t id, fp32 position, fp32 speed)
+{
+    uint8_t data[8];
+    uint8_t *pos = (uint8_t *)&position;
+    uint8_t *vel = (uint8_t *)&speed;
+
+    data[0] = pos[0];
+    data[1] = pos[1];
+    data[2] = pos[2];
+    data[3] = pos[3];
+    data[4] = vel[0];
+    data[5] = vel[1];
+    data[6] = vel[2];
+    data[7] = vel[3];
+
+    fdcan_send(id, hfdcan, data);
+}
+
+int float_to_uint(float x, float x_min, float x_max, int bits)
+{
+    float span = x_max - x_min;
+    float offset = x_min;
+    float result;
+
+    if (x > x_max) {
+        x = x_max;
+    } else if (x < x_min) {
+        x = x_min;
+    }
+
+    result = (x - offset) * ((float)((1 << bits) - 1)) / span;
+    return (int)result;
+}
+
+void CAN_cmd_dm_mit_current(FDCAN_HandleTypeDef *hfdcan, uint32_t id, fp32 torque)
+{
+    uint8_t data[8];
+    uint16_t p_int, v_int, kp_int, kd_int, t_int;
+
+    p_int  = float_to_uint(0.0f,  P_MIN,  P_MAX,  16);
+    v_int  = float_to_uint(0.0f,  V_MIN,  V_MAX,  12);
+    kp_int = float_to_uint(0.0f,  KP_MIN, KP_MAX, 12);
+    kd_int = float_to_uint(0.0f,  KD_MIN, KD_MAX, 12);
+    t_int  = float_to_uint(torque, T_MIN, T_MAX,  12);
+
+    data[0] = (uint8_t)(p_int >> 8);
+    data[1] = (uint8_t)(p_int & 0xFF);
+    data[2] = (uint8_t)(v_int >> 4);
+    data[3] = (uint8_t)(((v_int & 0xF) << 4) | (kp_int >> 8));
+    data[4] = (uint8_t)(kp_int & 0xFF);
+    data[5] = (uint8_t)(kd_int >> 4);
+    data[6] = (uint8_t)(((kd_int & 0xF) << 4) | (t_int >> 8));
+    data[7] = (uint8_t)(t_int & 0xFF);
+
+    fdcan_send(id, hfdcan, data);
+}
+
+void CAN_cmd_dm_mit(FDCAN_HandleTypeDef *hfdcan, uint32_t id,
+                     fp32 position, fp32 velocity,
+                     fp32 kp, fp32 kd, fp32 torque)
+{
+    uint8_t data[8];
+    uint16_t p_int, v_int, kp_int, kd_int, t_int;
+
+    p_int  = float_to_uint(position, P_MIN,  P_MAX,  16);
+    v_int  = float_to_uint(velocity, V_MIN,  V_MAX,  12);
+    kp_int = float_to_uint(kp,       KP_MIN, KP_MAX, 12);
+    kd_int = float_to_uint(kd,       KD_MIN, KD_MAX, 12);
+    t_int  = float_to_uint(torque,   T_MIN,  T_MAX,  12);
+
+    data[0] = (uint8_t)(p_int >> 8);
+    data[1] = (uint8_t)(p_int & 0xFF);
+    data[2] = (uint8_t)(v_int >> 4);
+    data[3] = (uint8_t)(((v_int & 0xF) << 4) | (kp_int >> 8));
+    data[4] = (uint8_t)(kp_int & 0xFF);
+    data[5] = (uint8_t)(kd_int >> 4);
+    data[6] = (uint8_t)(((kd_int & 0xF) << 4) | (t_int >> 8));
+    data[7] = (uint8_t)(t_int & 0xFF);
+
+    fdcan_send(id, hfdcan, data);
+}
+
+void CAN_cmd_loader(FDCAN_HandleTypeDef *hfdcan, int16_t loader_current)
+{
+    uint8_t data[8] = {0};
+
+    data[0] = (uint8_t)(loader_current >> 8);
+    data[1] = (uint8_t)loader_current;
+    fdcan_send(CAN_DJI_CMD_0X200, hfdcan, data);
+}
+
+void CAN_cmd_friction(FDCAN_HandleTypeDef *hfdcan, int16_t right_current, int16_t left_current)
+{
+    uint8_t data[8] = {0};
+
+    data[2] = (uint8_t)(right_current >> 8);
+    data[3] = (uint8_t)right_current;
+    data[4] = (uint8_t)(left_current >> 8);
+    data[5] = (uint8_t)left_current;
+    fdcan_send(CAN_DJI_CMD_0X200, hfdcan, data);
+}
+
+void CAN1_BTB_Control(BTB_Message_struct *btb)
+{
+    uint16_t vx = (btb->Chassis_Vx < 0) ? (uint16_t)(-btb->Chassis_Vx) : (uint16_t)btb->Chassis_Vx;
+    uint16_t vy = (btb->Chassis_Vy < 0) ? (uint16_t)(-btb->Chassis_Vy) : (uint16_t)btb->Chassis_Vy;
+    uint16_t vz = (btb->Chassis_Vz < 0) ? (uint16_t)(-btb->Chassis_Vz) : (uint16_t)btb->Chassis_Vz;
+    uint8_t data[8];
+
+    vx &= 0x3FFFu;
+    vy &= 0x3FFFu;
+    vz &= 0x1FFFu;
+
+    data[0] = (uint8_t)((btb->fric_state ? 1u : 0u) |
+                        ((uint8_t)(btb->Chassis_mode & 0x03) << 1) |
+                        ((btb->Keep_flag ? 1u : 0u) << 3) |
+                        ((btb->Fire_Control ? 1u : 0u) << 4) |
+                        (((uint8_t)btb->AImode & 0x03u) << 5) |
+                        ((btb->climb_flag ? 1u : 0u) << 7));
+    /* data[1].bit7 carries wireless-charge; the remaining bits retain Chassis_Message. */
+    data[1] = (uint8_t)(((uint8_t)btb->Chassis_Message & 0x7Fu) |
+                        ((btb->WirelessCharge ? 1u : 0u) << 7));
+    data[2] = (uint8_t)(((vx >> 8) & 0x3Fu) |
+                        ((btb->safe_mode ? 1u : 0u) << 6) |
+                        ((btb->AI_state ? 1u : 0u) << 7));
+    data[3] = (uint8_t)vx;
+    data[4] = (uint8_t)(((vy >> 8) & 0x3Fu) |
+                        ((btb->drift ? 1u : 0u) << 6) |
+                        ((btb->reset_state ? 1u : 0u) << 7));
+    data[5] = (uint8_t)vy;
+    data[6] = (uint8_t)(((vz >> 8) & 0x1Fu) |
+                        ((btb->Chassis_Vx < 0 ? 1u : 0u) << 5) |
+                        ((btb->Chassis_Vy < 0 ? 1u : 0u) << 6) |
+                        ((btb->Chassis_Vz < 0 ? 1u : 0u) << 7));
+    data[7] = (uint8_t)vz;
+
+    fdcan_send(CAN1_BTB_TX_ID, &hfdcan1, data);
+}
+
+void CAN1_BTB_EncoderFeedback(void)
+{
+    static uint8_t sequence;
+    uint8_t data[8] = {0};
+
+    /* 0x102: yaw raw ECD, pitch raw ECD, online flags, sequence, version. */
+    data[0] = (uint8_t)(gimbal_motor[1].raw_ecd >> 8);
+    data[1] = (uint8_t)gimbal_motor[1].raw_ecd;
+    data[2] = (uint8_t)(gimbal_motor[0].raw_ecd >> 8);
+    data[3] = (uint8_t)gimbal_motor[0].raw_ecd;
+    data[4] = (uint8_t)((gimbal_motor[1].init_flag == 0u ? 0x01u : 0u) |
+                        (gimbal_motor[0].init_flag == 0u ? 0x02u : 0u));
+    data[5] = sequence++;
+    data[6] = 0x01u;
+
+    fdcan_send(CAN1_BTB_ENCODER_TX_ID, &hfdcan1, data);
+}
+
+void CAN1_BTB_UIRefreshRequest(uint8_t refresh_pressed, uint8_t ai_fire_control)
+{
+    uint8_t data[8] = {0};
+
+    data[0] = (refresh_pressed != 0u) ? 1u : 0u;
+    data[1] = (ai_fire_control != 0u) ? 1u : 0u;
+    fdcan_send(CAN1_BTB_UI_REFRESH_TX_ID, &hfdcan1, data);
+}
+
+motor_measure_t *get_Gimbal_pitch_motor_measure_point(void)
+{
+    return &gimbal_motor[0];
+}
+
+motor_measure_t *get_Gimbal_yaw_motor_measure_point(void)
+{
+    return &gimbal_motor[1];
+}
+
+motor_measure_t *get_Shooter_loader_motor_measure_point(void)
+{
+    return &shooter_motor[0];
+}
+
+motor_measure_t *get_Shooter_right_motor_measure_point(void)
+{
+    return &shooter_motor[1];
+}
+
+motor_measure_t *get_Shooter_left_motor_measure_point(void)
+{
+    return &shooter_motor[2];
+}

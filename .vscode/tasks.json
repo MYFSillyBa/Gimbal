@@ -1,0 +1,87 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "CMake 配置（自动）",
+      "detail": "由 STM32 工程助手管理",
+      "type": "process",
+      "command": "D:\\STM32CubeCLT_1.22.0\\CMake\\bin\\cmake.exe",
+      "args": [
+        "-DACTION=configure",
+        "-P",
+        "D:\\STM32_Design\\dongbing27\\Gimbal\\.vscode\\stm32-daplink.cmake"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "PATH": "D:\\STM32CubeCLT_1.22.0\\GNU-tools-for-STM32\\bin;D:\\STM32CubeCLT_1.22.0\\Ninja\\bin;D:\\STM32CubeCLT_1.22.0\\CMake\\bin;${env:PATH}"
+        }
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "problemMatcher": [],
+      "hide": true
+    },
+    {
+      "label": "一键编译",
+      "detail": "由 STM32 工程助手管理",
+      "type": "process",
+      "command": "D:\\STM32CubeCLT_1.22.0\\CMake\\bin\\cmake.exe",
+      "args": [
+        "--build",
+        "--preset",
+        "Debug",
+        "--config",
+        "Debug"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "PATH": "D:\\STM32CubeCLT_1.22.0\\GNU-tools-for-STM32\\bin;D:\\STM32CubeCLT_1.22.0\\Ninja\\bin;D:\\STM32CubeCLT_1.22.0\\CMake\\bin;${env:PATH}"
+        }
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "dependsOn": "CMake 配置（自动）",
+      "dependsOrder": "sequence",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "一键烧录(DAPLINK)",
+      "detail": "由 STM32 工程助手管理",
+      "type": "process",
+      "command": "D:\\STM32CubeCLT_1.22.0\\CMake\\bin\\cmake.exe",
+      "args": [
+        "-DACTION=flash",
+        "-P",
+        "D:\\STM32_Design\\dongbing27\\Gimbal\\.vscode\\stm32-daplink.cmake"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "PATH": "D:\\STM32CubeCLT_1.22.0\\GNU-tools-for-STM32\\bin;D:\\STM32CubeCLT_1.22.0\\Ninja\\bin;D:\\STM32CubeCLT_1.22.0\\CMake\\bin;${env:PATH}"
+        }
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "problemMatcher": [],
+      "dependsOn": "一键编译",
+      "dependsOrder": "sequence"
+    }
+  ]
+}
