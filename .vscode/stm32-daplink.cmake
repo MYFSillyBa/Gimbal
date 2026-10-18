@@ -172,7 +172,7 @@ file(WRITE "${_stm32_state}/selection.txt" "${_stm32_signature}")
   set(_query "${_build}/.cmake/api/v1/query/client-cmake-daplink")
   file(MAKE_DIRECTORY "${_query}")
   file(WRITE "${_query}/codemodel-v2" "")
-  execute_process(COMMAND [=[D:/STM32CubeCLT_1.22.0/CMake/bin/cmake.exe]=] [=[--preset]=] [=[Debug]=] [=[--toolchain]=] [=[d:/STM32_Design/dongbing27/Gimbal/build/Debug/.stm32-tools/toolchain.cmake]=] [=[-DCMAKE_MAKE_PROGRAM=D:/STM32CubeCLT_1.22.0/Ninja/bin/ninja.exe]=]
+  execute_process(COMMAND [=[D:/STM32CubeCLT_1.22.0/CMake/bin/cmake.exe]=] [=[--preset]=] [=[Debug]=] [=[--toolchain]=] [=[d:/STM32_Design/dongbing27/Gimbal/build/Debug/.stm32-tools/toolchain.cmake]=] [=[-DCMAKE_EXPORT_COMPILE_COMMANDS=ON]=] [=[-DCMAKE_MAKE_PROGRAM=D:/STM32CubeCLT_1.22.0/Ninja/bin/ninja.exe]=]
     WORKING_DIRECTORY "${_root}" RESULT_VARIABLE _status COMMAND_ECHO STDOUT)
   if(NOT _status STREQUAL "0")
     message(FATAL_ERROR "CMake 配置失败：${_status}。任务仍可使用；请修正工程后再次运行编译任务。")

@@ -82,8 +82,9 @@ static fp32 ShooterLimit(fp32 value,fp32 min,fp32 max)
 static uint8_t shooter_heat_can_fire(void) //判断当前热量是否允许发射
 {
     fp32 heat_limit = (fp32)BTB_Message.shoot_heat_limit; //裁判系统热量上限
+    const fp32 heat = fmaxf(Shooter_Control.heat, (fp32)BTB_Message.calories);
 
-    if(BTB_Message.Shoot_Heat_flag == 0u)
+    if(BTB_RefereeIsValid() == 0u || BTB_Message.Shoot_Heat_flag == 0u)
     {
         return 0u;
     }
@@ -92,7 +93,7 @@ static uint8_t shooter_heat_can_fire(void) //判断当前热量是否允许发�
         return 0u;
     }
 
-    return (uint8_t)(Shooter_Control.heat < heat_limit - SHOOTER_HEAT_RESERVED);
+    return (uint8_t)(heat < heat_limit - SHOOTER_HEAT_RESERVED);
 }
 
 static void shooter_fric_speed_record_shot(void) //记录射击时刻，用于匹配弹速反馈
@@ -270,13 +271,15 @@ static void shooter_heat_update(void) //估算射击热量，计入冷却并校�
 static void shooter_keep_heat_limit_update(void) //根据热量和冷却速率限制连发拨弹转速
 {
     fp32 heat_limit = (fp32)BTB_Message.shoot_heat_limit; //裁判系统热量上限
+    const fp32 heat = fmaxf(Shooter_Control.heat, (fp32)BTB_Message.calories);
     fp32 omega_min;                                       //冷却允许的持续射频（发/s）
     fp32 omega_time;                                      //射频衰减时间参数
     fp32 shoot_k;                                         //射频衰减系数
     fp32 shoot_delta;                                     //射频计算判别式
     fp32 omega;                                           //热量限制后的射频（发/s）
 
-    if(heat_limit <= SHOOTER_HEAT_RESERVED || BTB_Message.Shoot_Heat_flag == 0u || BTB_Message.cooling_value <= 2u)
+    if(BTB_RefereeIsValid() == 0u || heat_limit <= SHOOTER_HEAT_RESERVED ||
+       BTB_Message.Shoot_Heat_flag == 0u || BTB_Message.cooling_value <= 2.0f)
     {
         Shooter_Control.heat_limited_loader_rpm = 0.0f;
         return;
@@ -286,7 +289,7 @@ static void shooter_keep_heat_limit_update(void) //根据热量和冷却速率�
     omega_min = ShooterLimit(omega_min, 0.0f, SHOOTER_KEEP_MAX_FREQ - 0.1f);
     omega_time = (heat_limit - SHOOTER_HEAT_RESERVED) / (5.0f * (SHOOTER_KEEP_MAX_FREQ - omega_min));
     shoot_k = (omega_min - SHOOTER_KEEP_MAX_FREQ) / omega_time;
-    shoot_delta = 25.0f * (SHOOTER_KEEP_MAX_FREQ - omega_min) * (SHOOTER_KEEP_MAX_FREQ - omega_min) + 5.0f * shoot_k * Shooter_Control.heat;
+    shoot_delta = 25.0f * (SHOOTER_KEEP_MAX_FREQ - omega_min) * (SHOOTER_KEEP_MAX_FREQ - omega_min) + 5.0f * shoot_k * heat;
 
     if(shoot_delta < 0.0f)
     {
@@ -297,7 +300,8 @@ static void shooter_keep_heat_limit_update(void) //根据热量和冷却速率�
         omega = omega_min + sqrtf(shoot_delta) / 5.0f;
     }
 
-    Shooter_Control.heat_limited_loader_rpm = ShooterLimit(omega * 240.0f, 0.0f, SHOOTER_LOADER_RPM);
+    Shooter_Control.heat_limited_loader_rpm = ShooterLimit(omega * SHOOTER_LOADER_RPM_PER_HZ,
+                                                        0.0f, SHOOTER_LOADER_RPM);
 }
 
 void Shooter_Task(void *argument)
@@ -353,7 +357,7 @@ void Shooter_Task(void *argument)
                 loader_target = SHOOTER_LOADER_ONE_RPM;
                 fire_active = 1u;
             }
-            else if(shoot_keep != 0u)
+            else if(shoot_keep != 0u && heat_can_fire != 0u)
             {
                 loader_target = SHOOTER_LOADER_ONE_RPM;
                 fire_active = 1u;

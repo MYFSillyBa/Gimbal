@@ -65,7 +65,6 @@
       "command": "D:\\STM32CubeCLT_1.22.0\\CMake\\bin\\cmake.exe",
       "args": [
         "-DACTION=flash",
-        "-DFIRMWARE_ELF=d:\\STM32_Design\\dongbing27\\Gimbal\\build\\Debug\\Gimbal.elf",
         "-P",
         "d:\\STM32_Design\\dongbing27\\Gimbal\\.vscode\\stm32-daplink.cmake"
       ],

@@ -27,6 +27,8 @@
 #define CAN1_BTB_RX_ID          0x101u
 #define CAN1_BTB_ENCODER_TX_ID  0x102u
 #define CAN1_BTB_UI_REFRESH_TX_ID 0x103u /* UI refresh key + AI fire-control state */
+#define CAN1_BTB_REFEREE_RX_ID   0x104u /* power W, heat limit, cooling x10, current heat */
+#define BTB_REFEREE_TIMEOUT_MS  100u
 #define BTB_BULLET_SPEED_SEQ_MASK 0x02u /* chassis -> gimbal, data[0] bit 1 */
 
 /* DM4310 IDs confirmed for this gimbal. */
@@ -107,13 +109,13 @@ typedef struct {
     bool bullet_speed_updated;
     bool outpost_state;
     bool v_power_flag;
-    bool Shoot_Heat_flag;
+    bool Shoot_Heat_flag; /* Fresh referee data and shooter output enabled. */
     float BulletSpeed;
     float K_chassis;
     uint16_t Shoot_Ammunition;
     uint8_t robot_level;
-    uint8_t ChassisPower_limit;
-    uint8_t cooling_value;
+    uint16_t ChassisPower_limit; /* W */
+    fp32 cooling_value;         /* heat units/s */
     uint16_t shoot_heat_limit;
     int16_t spin_speed_can;
 
@@ -137,6 +139,7 @@ void FDCAN_filter_Init(void);
 void CAN_TX_init(FDCAN_TxHeaderTypeDef *tx_header);
 
 void CAN1_BTB_Control(BTB_Message_struct *btb);
+uint8_t BTB_RefereeIsValid(void);
 void CAN1_BTB_EncoderFeedback(void);
 void CAN1_BTB_UIRefreshRequest(uint8_t refresh_pressed, uint8_t ai_fire_control);
 void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *hfdcan, uint32_t id);

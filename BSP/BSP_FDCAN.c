@@ -38,6 +38,19 @@ volatile uint32_t g_fdcan_tx_last_error_id;
 volatile HAL_StatusTypeDef g_fdcan_tx_last_status;
 static uint8_t btb_bullet_speed_seq_initialized;
 static uint8_t btb_bullet_speed_seq;
+static uint8_t btb_status_seen;
+static uint8_t btb_referee_seen;
+static uint32_t btb_last_status_tick;
+static uint32_t btb_last_referee_tick;
+
+uint8_t BTB_RefereeIsValid(void)
+{
+    const uint32_t now = HAL_GetTick();
+    return (btb_status_seen != 0u && btb_referee_seen != 0u &&
+            BTB_Message.init_flag == 0u &&
+            (uint32_t)(now - btb_last_status_tick) <= BTB_REFEREE_TIMEOUT_MS &&
+            (uint32_t)(now - btb_last_referee_tick) <= BTB_REFEREE_TIMEOUT_MS);
+}
 
 static void motor_heart_beat(void *motor)
 {
@@ -187,9 +200,18 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
     (void)RxFifo0ITs;
 
     while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) > 0) {
-        HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx_header, rx_data);
+        if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx_header, rx_data) != HAL_OK) {
+            break;
+        }
 
         if (hfdcan->Instance == FDCAN1) {
+            if ((rx_header.Identifier == CAN1_BTB_RX_ID ||
+                 rx_header.Identifier == CAN1_BTB_REFEREE_RX_ID) &&
+                (rx_header.IdType != FDCAN_STANDARD_ID ||
+                 rx_header.RxFrameType != FDCAN_DATA_FRAME ||
+                 rx_header.DataLength != FDCAN_DLC_BYTES_8)) {
+                continue;
+            }
             switch (rx_header.Identifier) {
             case CAN1_BTB_RX_ID:
             {
@@ -198,7 +220,6 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 
                 BTB_Message.ShootSpeed_limit = (char)((rx_data[0] >> 2) & 0x3Fu);
                 BTB_Message.HP_state = (rx_data[0] & 0x01u) != 0u;
-                BTB_Message.ChassisPower_limit = (rx_data[1] >> 4) & 0x0Fu;
                 BTB_Message.colour = (rx_data[1] & 0x08u) != 0u;
                 BTB_Message.self_ID = rx_data[1] & 0x07u;
                 BTB_Message.BulletSpeed = (fp32)rx_data[2] / 10.0f + 10.0f;
@@ -214,12 +235,20 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
                 BTB_Message.robot_level = rx_data[5];
                 BTB_Message.K_chassis = 1.0f;
                 BTB_Message.outpost_state = false;
-                BTB_Message.shoot_heat_limit = (uint16_t)((rx_data[3] >> 1) & 0x3Fu) * 10u;
-                BTB_Message.cooling_value = (uint8_t)(((rx_data[4] >> 1) & 0x3Fu) * 5u);
-                BTB_Message.calories = (uint16_t)((uint16_t)rx_data[6] << 8 | rx_data[7]);
+                btb_last_status_tick = HAL_GetTick();
+                btb_status_seen = 1u;
                 btb_clear_cnt(&BTB_Message);
                 break;
             }
+
+            case CAN1_BTB_REFEREE_RX_ID:
+                BTB_Message.ChassisPower_limit = (uint16_t)((uint16_t)rx_data[0] << 8 | rx_data[1]);
+                BTB_Message.shoot_heat_limit = (uint16_t)((uint16_t)rx_data[2] << 8 | rx_data[3]);
+                BTB_Message.cooling_value = (fp32)((uint16_t)((uint16_t)rx_data[4] << 8 | rx_data[5])) / 10.0f;
+                BTB_Message.calories = (uint16_t)((uint16_t)rx_data[6] << 8 | rx_data[7]);
+                btb_last_referee_tick = HAL_GetTick();
+                btb_referee_seen = 1u;
+                break;
 
             case CAN1_DM_PITCH_RX_ID:
                 get_motor_measure_dm(&gimbal_motor[0], rx_data);

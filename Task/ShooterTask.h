@@ -6,6 +6,7 @@
 #include "app_PID.h"
 #include "struct_typedef.h"
 
+/* M3508 friction motors have no gearbox: feedback/targets are shaft RPM (1:1). */
 #define SHOOTER_FRIC_RPM           6500.0f                                                //摩擦轮转速（rpm）
 #define SHOOTER_FRIC_RPM_MIN       5900.0f                                                //摩擦轮目标转速下限（rpm）
 #define SHOOTER_FRIC_RPM_MAX       6650.0f                                                //摩擦轮目标转速上限（rpm）
@@ -21,7 +22,14 @@
 #define SHOOTER_SPEED_HISTORY_LEN  50u                                                    //射击历史记录容量
 #define SHOOTER_SPEED_FEEDBACK_DELAY_MS 500u                                              //预计弹速反馈延时（ms）
 #define SHOOTER_SPEED_FEEDBACK_WINDOW_MS 200u                                             //反馈时间匹配容差（ms）
-#define SHOOTER_LOADER_RPM         4800.0f                                                //连发拨弹转速上限（rpm）
+/* M2006 P36 gearbox output directly drives a 12-slot loader, one round/slot. */
+#define SHOOTER_LOADER_SLOT_COUNT  12u
+#define SHOOTER_LOADER_GEAR_RATIO  36.0f
+#define SHOOTER_LOADER_RPM_PER_HZ  (60.0f * SHOOTER_LOADER_GEAR_RATIO / (fp32)SHOOTER_LOADER_SLOT_COUNT)
+#if SHOOTER_LOADER_SLOT_COUNT == 0
+#error "SHOOTER_LOADER_SLOT_COUNT must be positive"
+#endif
+#define SHOOTER_LOADER_RPM         4800.0f                                                //连发拨弹转速上限（电机轴 rpm）
 #define SHOOTER_LOADER_ONE_RPM     2000.0f                                                //单发拨弹转速（rpm）
 #define SHOOTER_JAM_SPEED_RPM      100.0f                                                 //堵转判定转速阈值（rpm）
 #define SHOOTER_REVERSE_RPM      -4000.0f                                                 //卡弹反转转速（rpm）
