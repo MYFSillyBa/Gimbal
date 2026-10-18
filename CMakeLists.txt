@@ -71,6 +71,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 # target: ${CMAKE_PROJECT_NAME}
 # folder: APP
 # folder: BSP
+# folder: Core
 # folder: Task
 # selection: explicit
 # selected-file: APP/app_DBUS.c
