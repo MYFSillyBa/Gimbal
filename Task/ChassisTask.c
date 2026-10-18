@@ -81,12 +81,12 @@ static fp32 wrap_pi(fp32 angle)
 
 static uint8_t chassis_yaw_online(const Chassis_Control_t *ctrl)
 {
-    return (uint8_t)(ctrl->yaw_motor != NULL && ctrl->yaw_motor->init_flag == 0u);
+    return (uint8_t)(ctrl->yaw_motor != NULL && ctrl->yaw_motor->init_flag == 0u && Gimbal_IsCalibrated());
 }
 
 static fp32 chassis_follow_middle_rad(void)
 {
-    fp32 follow_middle_rad = CHASSIS_FOLLOW_MIDDLE_RAD;
+    fp32 follow_middle_rad = Gimbal_GetYawForwardRad();
 
     if(Gimbal_reverse_flag != 0u)
     {
@@ -108,7 +108,7 @@ static fp32 chassis_yaw_error_ecd(const Chassis_Control_t *ctrl)
 
 static fp32 chassis_yaw_relative_ecd(const Chassis_Control_t *ctrl)
 {
-    fp32 yaw_error_rad = wrap_pi(ctrl->yaw_motor->DM_ecd - CHASSIS_FOLLOW_MIDDLE_RAD);
+    fp32 yaw_error_rad = wrap_pi(ctrl->yaw_motor->DM_ecd - Gimbal_GetYawForwardRad());
     return yaw_error_rad * CHASSIS_YAW_RAD_TO_ECD;
 }
 
@@ -201,14 +201,14 @@ void Chassis_Task(void *argument)
         key_vx = 0.0f;
         gyro_phase = 0.0f;
         PID_clear(&Chassis_Control.follow_pid);
-        BTB_Message.safe_mode = (Main_Control.Control_type != Security_Mode);
+        BTB_Message.safe_mode = false;
     }
     else
     {
         if(MainControl_IsKMOnline() != 0u)
         {
-            key_vy = keyboard_axis(MainControl_KeyCheck(KEY_W),MainControl_KeyCheck(KEY_S),Chassis_Control.vy_set);
-            key_vx = keyboard_axis(MainControl_KeyCheck(KEY_D),MainControl_KeyCheck(KEY_A),Chassis_Control.vx_set);
+            key_vy = keyboard_axis(MainControl_KeyCheck(KEY_W),MainControl_KeyCheck(KEY_S),key_vy);
+            key_vx = keyboard_axis(MainControl_KeyCheck(KEY_D),MainControl_KeyCheck(KEY_A),key_vx);
 
             vy_cmd = key_vy * CHASSIS_DBUS_TO_SPEED;
             vx_cmd = key_vx * CHASSIS_DBUS_TO_SPEED;

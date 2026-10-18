@@ -15,9 +15,7 @@
 #define CHASSIS_KEY_STEP            8.0f
 #define CHASSIS_KEY_MAX             1142.0f
 #define CHASSIS_KEY_DECAY           32.0f
-#define CHASSIS_KEY_MAX             1142.0f
-
-#define CHASSIS_FOLLOW_MIDDLE_RAD   0.89411974f
+#define CHASSIS_FOLLOW_MIDDLE_RAD   ROBOT_YAW_FORWARD_RAD
 #define CHASSIS_YAW_RAD_TO_ECD      (HALF_ECD_RANGE / CHASSIS_PI)
 
 typedef struct {

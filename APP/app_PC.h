@@ -33,6 +33,7 @@ typedef struct PC_Data_s {
     fp32 pitch_vel; /* rad/s，视觉目标角速度 */
     fp32 yaw_acc;   /* rad/s²，视觉目标角加速度 */
     fp32 pitch_acc; /* rad/s²，视觉目标角加速度 */
+    uint32_t frame_seq;
     uint8_t raw_mode;
     uint8_t fire_ready;
     uint8_t target_valid;

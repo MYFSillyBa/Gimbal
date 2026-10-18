@@ -6,6 +6,7 @@
 
 #define IMU_RX_BUF_NUM          64u
 #define IMU_FRAME_MIN_LENGTH    50u
+#define IMU_FRAME_MAX_LENGTH    384u
 #define IMU_OFFLINE_MAX         5u
 
 typedef struct HI83_IMU_Data_s {
@@ -46,6 +47,7 @@ extern uint8_t imu_rx_buf[2][IMU_RX_BUF_NUM];
 
 void IMU_control_init(void);
 void app_IMU_rx_callback(const uint8_t *buf, uint16_t len);
+void app_IMU_rx_error(void);
 uint8_t HI83_IMU_ParseFrame(const uint8_t *frame, uint16_t frame_len, HI83_IMU_Data_t *out);
 const fp32 *get_INS_angle_point(void);
 const fp32 *get_gyro_data_point(void);

@@ -1,4 +1,5 @@
 #include "BSP_FDCAN.h"
+#include <math.h>
 
 extern FDCAN_HandleTypeDef hfdcan1;
 extern FDCAN_HandleTypeDef hfdcan2;
@@ -20,15 +21,16 @@ motor_measure_t gimbal_motor[2] = {
 };
 
 motor_measure_t shooter_motor[3] = {
-    [0] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .offline_max_cnt = FDCAN_OFFLINE_MAX},
-    [1] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .offline_max_cnt = FDCAN_OFFLINE_MAX},
-    [2] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .offline_max_cnt = FDCAN_OFFLINE_MAX},
+    [0] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
+    [1] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
+    [2] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
 };
 
 BTB_Message_struct BTB_Message = {
     .heart_beat = btb_heart_beat,
     .clear_cnt = btb_clear_cnt,
     .offline_max_cnt = FDCAN_OFFLINE_MAX,
+    .init_flag = 1u,
 };
 
 FDCAN_TxHeaderTypeDef hTxHeader;
@@ -109,6 +111,17 @@ static void get_motor_measure_dji(motor_measure_t *motor, const uint8_t data[8])
 {
     motor->last_ecd = motor->ecd;
     motor->ecd = (uint16_t)((uint16_t)data[0] << 8 | data[1]);
+    motor->raw_ecd = motor->ecd;
+    if (motor->ecd_initialized == 0u) {
+        motor->total_ecd = motor->ecd;
+        motor->last_ecd = motor->ecd;
+        motor->ecd_initialized = 1u;
+    } else {
+        int32_t delta = (int32_t)motor->ecd - motor->last_ecd;
+        if (delta > 4096) delta -= 8192;
+        else if (delta < -4096) delta += 8192;
+        motor->total_ecd += delta;
+    }
     motor->speed_rpm = (int16_t)((uint16_t)data[2] << 8 | data[3]);
     motor->given_current = (int16_t)((uint16_t)data[4] << 8 | data[5]);
     motor->temperate = data[6];
@@ -120,30 +133,19 @@ static void get_motor_measure_dm(motor_measure_t *motor, const uint8_t data[8])
     motor->ID = data[0] & 0x0Fu;
     motor->ERR = (data[0] >> 4) & 0x0Fu;
     motor->raw_ecd = (uint16_t)((uint16_t)data[1] << 8 | data[2]);
-    motor->DM_ecd = (fp32)motor->raw_ecd / 65536.0f * 12.56638f - 6.28319f;
-    motor->DM_speed_rpm = (fp32)((uint16_t)data[3] << 4 | (data[4] >> 4)) / 4096.0f * 60.0f - 30.0f;
-    motor->Torque = (fp32)(((uint16_t)(data[4] & 0x0Fu) << 8) | data[5]) / 4096.0f * 20.0f - 10.0f;
+    motor->DM_ecd = (fp32)motor->raw_ecd / 65535.0f * (P_MAX - P_MIN) + P_MIN;
+    motor->DM_speed_rpm = (fp32)((uint16_t)data[3] << 4 | (data[4] >> 4)) / 4095.0f * (V_MAX - V_MIN) + V_MIN; /* rad/s */
+    motor->Torque = (fp32)(((uint16_t)(data[4] & 0x0Fu) << 8) | data[5]) / 4095.0f * (T_MAX - T_MIN) + T_MIN;
     motor->T_MOS = data[6];
     motor->T_Rotor = data[7];
 }
 
 static void update_loader_round(motor_measure_t *motor)
 {
-    int16_t delta = (int16_t)(motor->ecd - motor->last_ecd);
-
-    if (delta < -(int16_t)HALF_ECD_RANGE) {
-        motor->flag++;
-    } else if (delta > (int16_t)HALF_ECD_RANGE) {
-        motor->flag--;
-    }
-
-    if (motor->flag >= 36) {
-        motor->flag -= 36;
-    } else if (motor->flag < 0) {
-        motor->flag += 36;
-    }
-
-    motor->flag_ecd = (int32_t)motor->flag * (int32_t)ECD_RANGE + motor->ecd;
+    int64_t position = motor->total_ecd % (36 * 8192);
+    if (position < 0) position += 36 * 8192;
+    motor->flag_ecd = (int32_t)position;
+    motor->flag = (int16_t)(position / 8192);
 }
 
 void FDCAN_filter_Init(void)
@@ -203,6 +205,8 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
         if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx_header, rx_data) != HAL_OK) {
             break;
         }
+        if (rx_header.IdType != FDCAN_STANDARD_ID || rx_header.RxFrameType != FDCAN_DATA_FRAME ||
+            rx_header.DataLength != FDCAN_DLC_BYTES_8) continue;
 
         if (hfdcan->Instance == FDCAN1) {
             if ((rx_header.Identifier == CAN1_BTB_RX_ID ||
@@ -284,16 +288,6 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
             default:
                 break;
             }
-        } else if (hfdcan->Instance == FDCAN3) {
-            switch (rx_header.Identifier) {
-            case CAN3_DM_PITCH_RX_ID:
-                get_motor_measure_dm(&gimbal_motor[0], rx_data);
-                motor_clear_cnt(&gimbal_motor[0]);
-                break;
-
-            default:
-                break;
-            }
         }
     }
 
@@ -357,6 +351,7 @@ int float_to_uint(float x, float x_min, float x_max, int bits)
     float span = x_max - x_min;
     float offset = x_min;
     float result;
+    if (!isfinite(x)) x = 0.0f;
 
     if (x > x_max) {
         x = x_max;
@@ -478,7 +473,7 @@ void CAN1_BTB_EncoderFeedback(void)
     static uint8_t sequence;
     uint8_t data[8] = {0};
 
-    /* 0x102: yaw raw ECD, pitch raw ECD, online flags, sequence, version. */
+    /* 0x102: yaw/pitch DM position words, online flags, sequence, version. */
     data[0] = (uint8_t)(gimbal_motor[1].raw_ecd >> 8);
     data[1] = (uint8_t)gimbal_motor[1].raw_ecd;
     data[2] = (uint8_t)(gimbal_motor[0].raw_ecd >> 8);

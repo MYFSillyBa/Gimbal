@@ -2,6 +2,8 @@
 #include "bsp_uart.h"
 #include <stddef.h>
 #include <string.h>
+#include <math.h>
+#include "robot_config.h"
 
 __attribute__((section(".AXI_SRAM"), aligned(32)))
 uint8_t imu_rx_buf[2][IMU_RX_BUF_NUM];
@@ -10,6 +12,8 @@ static void imu_heart_beat(void *imu);
 static void imu_clear_cnt(void *imu);
 static void crc16_update(uint16_t *current_crc, const uint8_t *src, uint32_t len);
 static uint8_t imu_yaw_initialized;
+static uint8_t imu_stream[IMU_FRAME_MAX_LENGTH];
+static uint16_t imu_stream_len;
 
 #define HI83_TAG                0x83u
 #define HI83_FIXED_PAYLOAD_LEN  8u
@@ -22,6 +26,7 @@ IMU_Data_t mpu_data = {
     .heart_beat = imu_heart_beat,
     .clear_cnt = imu_clear_cnt,
     .offline_max_cnt = IMU_OFFLINE_MAX,
+    .init_flag = 1u,
 };
 
 static void imu_heart_beat(void *imu)
@@ -195,16 +200,24 @@ uint8_t HI83_IMU_ParseFrame(const uint8_t *frame, uint16_t frame_len, HI83_IMU_D
         return 0u;
     }
 
-    return hi83_parse_payload(&frame[6], data_len, out);
+    if (hi83_parse_payload(&frame[6], data_len, out) == 0u) {
+        return 0u;
+    }
+    for (uint8_t i = 0u; i < 3u; i++) {
+        if (!isfinite(out->acc_b[i]) || !isfinite(out->gyr_b[i]) || !isfinite(out->rpy[i])) {
+            return 0u;
+        }
+    }
+    return 1u;
 }
 
-static void imu_parse_frame(const uint8_t *buf, uint16_t len, IMU_Data_t *imu)
+static uint8_t imu_parse_frame(const uint8_t *buf, uint16_t len, IMU_Data_t *imu)
 {
     HI83_IMU_Data_t hi83_data;
     fp32 last_yaw;
 
     if (imu == NULL || HI83_IMU_ParseFrame(buf, len, &hi83_data) == 0u) {
-        return;
+        return 0u;
     }
 
     last_yaw = imu->INS_angle[0];
@@ -212,9 +225,9 @@ static void imu_parse_frame(const uint8_t *buf, uint16_t len, IMU_Data_t *imu)
     imu->INS_accel[0] = hi83_data.acc_b[0];
     imu->INS_accel[1] = hi83_data.acc_b[1];
     imu->INS_accel[2] = hi83_data.acc_b[2];
-    imu->INS_gyro[1] = hi83_data.gyr_b[0];
-    imu->INS_gyro[2] = hi83_data.gyr_b[1];
-    imu->INS_gyro[0] = hi83_data.gyr_b[2];
+    imu->INS_gyro[0] = hi83_data.gyr_b[ROBOT_IMU_YAW_GYRO_AXIS];
+    imu->INS_gyro[1] = hi83_data.gyr_b[ROBOT_IMU_PITCH_GYRO_AXIS];
+    imu->INS_gyro[2] = hi83_data.gyr_b[ROBOT_IMU_ROLL_GYRO_AXIS];
     imu->INS_angle[2] = hi83_data.rpy[0];
     imu->INS_angle[1] = hi83_data.rpy[1];
     imu->INS_angle[0] = hi83_data.rpy[2];
@@ -241,16 +254,47 @@ static void imu_parse_frame(const uint8_t *buf, uint16_t len, IMU_Data_t *imu)
     }
 
     imu_clear_cnt(imu);
+    return 1u;
 }
 
 void app_IMU_rx_callback(const uint8_t *buf, uint16_t len)
 {
-    imu_parse_frame(buf, len, &mpu_data);
+    if (buf == NULL) return;
+    while (len-- != 0u) {
+        if (imu_stream_len == sizeof(imu_stream)) {
+            memmove(imu_stream, imu_stream + 1, --imu_stream_len);
+        }
+        imu_stream[imu_stream_len++] = *buf++;
+        while (imu_stream_len >= 2u) {
+            uint16_t frame_len = 0u;
+            if (imu_stream[0] == 0x5au && imu_stream[1] == 0xa5u) {
+                if (imu_stream_len < 4u) break;
+                uint32_t total = (uint32_t)le_u16(imu_stream + 2) + 6u;
+                if (total >= IMU_FRAME_MIN_LENGTH && total <= sizeof(imu_stream)) {
+                    if (imu_stream_len < total) break;
+                    if (imu_parse_frame(imu_stream, (uint16_t)total, &mpu_data) != 0u) {
+                        frame_len = (uint16_t)total;
+                    }
+                }
+            }
+            if (frame_len == 0u) frame_len = 1u;
+            imu_stream_len -= frame_len;
+            memmove(imu_stream, imu_stream + frame_len, imu_stream_len);
+        }
+    }
+}
+
+void app_IMU_rx_error(void)
+{
+    mpu_data.init_flag = 1u;
+    imu_stream_len = 0u;
 }
 
 void IMU_control_init(void)
 {
     memset(imu_rx_buf, 0, sizeof(imu_rx_buf));
+    app_IMU_rx_error();
+    imu_yaw_initialized = 0u;
     BSP_USART_IMU_Init((uint32_t *)imu_rx_buf[0],
                        (uint32_t *)imu_rx_buf[1],
                        IMU_RX_BUF_NUM);

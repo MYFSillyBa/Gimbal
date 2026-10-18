@@ -52,7 +52,7 @@
 osThreadId_t Gimbal_TaskHandle;
 const osThreadAttr_t Gimbal_Task_attributes = {
   .name = "Gimbal_Task",
-  .stack_size = 256 * 4,
+  .stack_size = 512 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* Definitions for MainControlTask */

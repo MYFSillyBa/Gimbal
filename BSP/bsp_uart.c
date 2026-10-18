@@ -41,6 +41,10 @@ static uint8_t *pc_dma_buf;
 static uint16_t pc_dma_capacity;
 static uint16_t pc_dma_position;
 static volatile uint8_t pc_dma_restart_pending;
+static uint8_t *imu_dma_buf;
+static uint16_t imu_dma_capacity;
+static uint16_t imu_dma_position;
+static volatile uint8_t imu_dma_restart_pending;
 
 /* debug counters: same style as chassis, extended to all UART rx events. */
 volatile uint32_t g_uart_cb_count;
@@ -223,12 +227,24 @@ void BSP_USART_PC_Service(void)
 
 void BSP_USART_IMU_Init(uint32_t *buf0, uint32_t *buf1, uint32_t buf_len)
 {
-    USART_RxDMA_MultiBuffer_Init(&huart4, buf0, buf1, buf_len);
+    (void)buf1;
+    imu_dma_buf = (uint8_t *)buf0;
+    imu_dma_capacity = (uint16_t)buf_len;
+    imu_dma_restart_pending = 1u;
+    BSP_USART_IMU_Service();
 }
 
-/* ===================================================================
- *  Rx Handlers - same CT-toggle style as Vela_Chasis.
- * =================================================================== */
+void BSP_USART_IMU_Service(void)
+{
+    if (imu_dma_restart_pending == 0u || imu_dma_buf == NULL || imu_dma_capacity == 0u) return;
+    HAL_UART_AbortReceive(&huart4);
+    __HAL_UART_CLEAR_FLAG(&huart4, UART_CLEAR_OREF | UART_CLEAR_NEF | UART_CLEAR_PEF | UART_CLEAR_FEF | UART_CLEAR_IDLEF);
+    CLEAR_BIT(((DMA_Stream_TypeDef *)huart4.hdmarx->Instance)->CR, DMA_SxCR_DBM | DMA_SxCR_CT);
+    imu_dma_position = 0u;
+    if (HAL_UARTEx_ReceiveToIdle_DMA(&huart4, imu_dma_buf, imu_dma_capacity) == HAL_OK) {
+        imu_dma_restart_pending = 0u;
+    }
+}
 
 static void USER_USART_DBUS_RxHandler(UART_HandleTypeDef *huart, uint16_t size)
 {
@@ -326,22 +342,16 @@ static void USER_USART_PC_RxHandler(UART_HandleTypeDef *huart, uint16_t size)
 
 static void USER_USART_IMU_RxHandler(UART_HandleTypeDef *huart, uint16_t size)
 {
-    DMA_Stream_TypeDef *dma = (DMA_Stream_TypeDef *)huart->hdmarx->Instance;
-
     g_uart_cb_count++;
     g_uart_rx_size = size;
     g_uart_dma_counter = (uint32_t)__HAL_DMA_GET_COUNTER(huart->hdmarx);
-
-    if ((dma->CR & DMA_SxCR_CT) == RESET) {
-        __HAL_DMA_DISABLE(huart->hdmarx);
-        dma->CR |= DMA_SxCR_CT;
-        __HAL_DMA_SET_COUNTER(huart->hdmarx, IMU_RX_BUF_NUM * 2u);
-        app_IMU_rx_callback(imu_rx_buf[0], size);
-    } else {
-        __HAL_DMA_DISABLE(huart->hdmarx);
-        dma->CR &= ~DMA_SxCR_CT;
-        __HAL_DMA_SET_COUNTER(huart->hdmarx, IMU_RX_BUF_NUM * 2u);
-        app_IMU_rx_callback(imu_rx_buf[1], size);
+    if (imu_dma_restart_pending != 0u || size == 0u || size > imu_dma_capacity) return;
+    PC_DMA_Ranges_t ranges = BSP_PC_DMA_Ranges(imu_dma_position, size, imu_dma_capacity);
+    imu_dma_position = size;
+    for (uint8_t i = 0u; i < 2u; i++) {
+        if (ranges.length[i] != 0u) {
+            app_IMU_rx_callback(imu_dma_buf + ranges.offset[i], ranges.length[i]);
+        }
     }
 }
 
@@ -432,6 +442,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
         return; /* 循环 DMA 不停、不重装；HT/TC/IDLE 共用写入位置。 */
     } else if (huart->Instance == UART4) {
         USER_USART_IMU_RxHandler(huart, Size);
+        return;
     } else {
         return;
     }
@@ -444,6 +455,11 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
+    if (huart->Instance == UART4) {
+        app_IMU_rx_error();
+        imu_dma_restart_pending = 1u;
+        return;
+    }
     if (huart->Instance == UART8) {
         app_PC_rx_error();
         pc_dma_restart_pending = 1u;

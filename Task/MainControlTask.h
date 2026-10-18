@@ -42,6 +42,7 @@ typedef struct {
     ChassisMode_e Chassis_mode;
     GimbalMode_e Gimbal_mode;
     ShootMode_e Shoot_mode;
+    uint32_t single_shot_seq; /* Monotonic request; survives mode resets. */
     int16_t remote_gyro_vz; /* VT03 N 档的小陀螺旋转速度，沿用原按键工程 ±5000。 */
 } Main_Control_t;
 
@@ -61,5 +62,7 @@ uint8_t MainControl_IsKMOnline(void);
 uint8_t MainControl_KeyCheck(uint16_t key);
 uint8_t MainControl_ISVT03Online(void);
 void MainControl_Task(void *argument);
+void MainControl_Step(void);
+uint8_t Allow_TurnAround(void);
 
 #endif /* __MAINCONTROLTASK_H__ */

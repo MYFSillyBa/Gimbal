@@ -1,0 +1,88 @@
+#include <stdio.h>
+#include <string.h>
+#include <setjmp.h>
+#include "FreeRTOS.h"
+#include "../Task/MainControlTask.c"
+#include "../BSP/BSP_VT03.c"
+#include "../Task/ChassisTask.c"
+#include "../APP/app_PID.c"
+
+static unsigned failures;
+static jmp_buf task_exit;
+static uint32_t tick;
+static unsigned left90_requests;
+static uint8_t calibrated;
+motor_measure_t gimbal_motor[2];
+static BTB_Message_struct chassis_sent;
+RC_ctrl_t rc_ctrl;
+PC_Data_t PC_data;
+BTB_Message_struct BTB_Message;
+volatile uint8_t Gimbal_turnaround_active, Gimbal_reverse_flag, Gimbal_left_90_active;
+#define CHECK(c,m) do { if (!(c)) { printf("FAIL: %s\n",m); failures++; } } while (0)
+TickType_t xTaskGetTickCount(void) { return tick; }
+void vTaskDelayUntil(TickType_t *t, TickType_t n) { tick += n; longjmp(task_exit,1); }
+void osDelay(unsigned n) { tick += n; longjmp(task_exit,1); }
+void BSP_USART_VT03_Init(uint32_t *a,uint32_t *b,uint32_t n) {}
+RC_ctrl_t *get_remote_control_point(void) { return &rc_ctrl; }
+uint8_t PC_target_available(void) { return PC_data.init_flag == 0 && PC_data.target_valid; }
+uint8_t PC_next_aim_mode(uint8_t m) { return m == 0 ? 2 : (m == 2 ? 3 : 0); }
+void Gimbal_RequestLeft90Toggle(void) { left90_requests++; }
+fp32 Gimbal_GetYawForwardRad(void) { return 0; }
+uint8_t Gimbal_IsCalibrated(void) { return calibrated; }
+motor_measure_t *get_Gimbal_yaw_motor_measure_point(void) { return &gimbal_motor[1]; }
+void CAN1_BTB_Control(BTB_Message_struct *p) { chassis_sent=*p; }
+void CAN1_BTB_UIRefreshRequest(uint8_t a,uint8_t b) {}
+static void step(void) { if (setjmp(task_exit) == 0) MainControl_Task(NULL); }
+static void chassis_step(void) { if (setjmp(task_exit) == 0) Chassis_Task(NULL); }
+
+int main(void)
+{
+    vt03_ctrl.rc.init_flag = 0; vt03_ctrl.rc.s[0] = VT03_MODE_C; step();
+    vt03_ctrl.rc.s[0] = VT03_MODE_N; step(); step();
+    CHECK(Main_Control.Control_input == Control_Input_VT03 && Main_Control.Control_type == Control_Mode,
+          "N selects VT03 sticks, independent of DBUS");
+    vt03_ctrl.rc.ch[0]=10; vt03_ctrl.rc.ch[1]=20; vt03_ctrl.rc.ch[2]=30; vt03_ctrl.rc.ch[3]=40;
+    MainControl_StickInput_t sticks = MainControl_GetStickInput();
+    CHECK(sticks.yaw == 10 && sticks.pitch == -20 && sticks.chassis_x == 40 && sticks.chassis_y == 30,
+          "N stick mapping matches reference");
+    vt03_ctrl.custom_left_button = 1; step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "remote left button toggles friction");
+    for (unsigned i=0;i<8;i++) step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "held button does not retoggle friction");
+    vt03_ctrl.rc.ch[4] = -400; step();
+    CHECK(Main_Control.Shoot_mode == Shoot_One, "negative dial creates one single-shot request");
+    step(); CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "short hold does not repeat single shots");
+    for (unsigned i=0;i<250;i++) step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Keep, "long dial hold requests continuous firing");
+    vt03_ctrl.rc.ch[4] = 0; step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "dial release stops continuous firing");
+    vt03_ctrl.custom_right_button=1; step();
+    CHECK(Main_Control.Chassis_mode == Chassis_Unfollow, "remote right button disables following");
+    vt03_ctrl.trigger=1; step();
+    CHECK(Main_Control.Chassis_mode == Chassis_Gyro && Main_Control.remote_gyro_vz == -5000,
+          "trigger toggles gyro while unfollowing");
+    vt03_ctrl.rc.s[0] = VT03_MODE_C; step();
+    CHECK(Main_Control.Control_type == Security_Mode && Main_Control.Shoot_mode == Shoot_Stop,
+          "C clears fire and control state");
+    vt03_ctrl.rc.s[0] = VT03_MODE_N; step(); step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Stop, "held button across C to N does not restart friction");
+    vt03_ctrl.custom_left_button=0; vt03_ctrl.custom_right_button=0; vt03_ctrl.trigger=0; step();
+    vt03_ctrl.rc.s[0] = VT03_MODE_S; vt03_ctrl.rc.v=KEY_Z; step(); step();
+    CHECK(MainControl_IsKMOnline() && Main_Control.Shoot_mode == Shoot_Stop,
+          "keyboard mode requires release after switching");
+    vt03_ctrl.rc.v=0; step(); vt03_ctrl.rc.v=KEY_Z; step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "Z toggles keyboard friction");
+    vt03_ctrl.rc.press_r=1; vt03_ctrl.rc.press_l=1; step();
+    CHECK(Main_Control.Gimbal_mode == Gimbal_AI, "right mouse selects auto aim");
+    vt03_ctrl.rc.v=KEY_W; gimbal_motor[1].init_flag=1; key_vx=key_vy=0;
+    chassis_step(); float first_speed=chassis_sent.Chassis_Vy;
+    chassis_step(); float second_speed=chassis_sent.Chassis_Vy;
+    CHECK(first_speed==56 && second_speed==112, "keyboard acceleration retains stick units before body conversion");
+    gimbal_motor[1].init_flag=0; gimbal_motor[1].DM_ecd=1;
+    Main_Control.Chassis_mode=Chassis_Follow; chassis_step();
+    CHECK(chassis_sent.Chassis_Vz==0, "uncalibrated yaw center cannot command chassis following");
+    vt03_ctrl.rc.init_flag=1; step();
+    CHECK(Main_Control.Control_type == Security_Mode && Main_Control.Shoot_mode == Shoot_Stop,
+          "remote loss immediately clears controls");
+    printf("control: %u failure(s)\n",failures); return failures != 0;
+}

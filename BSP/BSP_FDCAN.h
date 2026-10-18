@@ -4,6 +4,7 @@
 #include "fdcan.h"
 #include "stdbool.h"
 #include "struct_typedef.h"
+#include "robot_config.h"
 
 #define FDCAN_OFFLINE_MAX       5u
 
@@ -31,15 +32,12 @@
 #define BTB_REFEREE_TIMEOUT_MS  100u
 #define BTB_BULLET_SPEED_SEQ_MASK 0x02u /* chassis -> gimbal, data[0] bit 1 */
 
-/* DM4310 IDs confirmed for this gimbal. */
-#define CAN1_DM_PITCH_TX_ID     0x02u
-#define CAN1_DM_PITCH_RX_ID     0x12u
+/* Yaw DM4310 keeps the existing MIT IDs and mapping ranges above. */
 #define CAN1_DM_YAW_TX_ID       0x01u
 #define CAN1_DM_YAW_RX_ID       0x11u
 
-/* CAN3 pitch test bus: keep the same motor IDs, receive-only for now. */
-#define CAN3_DM_PITCH_TX_ID     CAN1_DM_PITCH_TX_ID
-#define CAN3_DM_PITCH_RX_ID     CAN1_DM_PITCH_RX_ID
+#define CAN1_DM_PITCH_TX_ID     0x02u
+#define CAN1_DM_PITCH_RX_ID     0x12u
 
 /* DJI motors: CAN1 has loader 2006, CAN2 has two friction wheels. */
 #define CAN1_LOADER_RX_ID       0x201u
@@ -51,6 +49,8 @@ typedef struct {
     uint16_t last_ecd;
     uint16_t ecd;
     uint16_t raw_ecd; /* Raw 16-bit position word from a DM motor feedback frame. */
+    int64_t total_ecd; /* Unwrapped DJI motor encoder, in rotor counts. */
+    uint8_t ecd_initialized;
     int16_t speed_rpm;
     int16_t given_current;
     uint8_t temperate;

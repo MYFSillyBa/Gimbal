@@ -7,7 +7,8 @@
 #include "app_DBUS.h"
 #include "app_IMU.h"
 #include "app_PC.h"
+#include "bsp_uart.h"
 
-void Power_Task(void const *argument);
+void Power_Task(void *argument);
 
 #endif /* __POWERTASK_H__ */

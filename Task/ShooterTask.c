@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "app_PC.h"
+#include "GimbalTask.h"
+#include <string.h>
 #include "FreeRTOS.h"
 #include "task.h"
 #include "cmsis_os2.h"
@@ -14,23 +16,15 @@ extern FDCAN_HandleTypeDef hfdcan2;
 Shooter_Control_t Shooter_Control; //发射机构控制数据
 
 static const fp32 Fire_PID[5] = {15.0f, 0.0f, 20.0f, 16000.0f, 2000.0f};     //摩擦轮    Kp、Ki、Kd、输出限幅、积分限幅
-static const fp32 Loader_PID[5] = {15.0f, 0.0f, 20.0f, 16000.0f, 2000.0f};   //拨弹盘  Kp、Ki、Kd、输出限幅、积分限幅
+static const fp32 Loader_PID[5] = {15.0f, 0.0f, 20.0f, 10000.0f, 2000.0f};   //拨弹盘  Kp、Ki、Kd、输出限幅、积分限幅
 
-static uint8_t loader_one_active;                                //单发执行标志
-static uint8_t shoot_keep;                                       //单发持续拨弹标志
-static uint8_t fric_ready_seen;                                  //本次单发中摩擦轮曾达速
-static uint16_t one_shoot_ticks;                                 //单发执行次数（每次 2 ms）
-static uint16_t reverse_keep;                                    //反转剩余次数（每次 2 ms）
-static uint8_t heat_status;                                      //热量检测状态：0 检测，1 记弹，2 停止
-static uint8_t heat_up_flag;                                     //当前摩擦轮转速上升标志
-static uint8_t heat_last_up_flag;                                //上次摩擦轮转速上升标志
-static uint16_t heat_last_speed = (uint16_t)SHOOTER_FRIC_RPM;    //上次摩擦轮平均转速（rpm）
-static uint16_t heat_total_speed = (uint16_t)SHOOTER_FRIC_RPM;   //当前摩擦轮平均转速（rpm）
-static uint16_t heat_speed_min;                                  //转速下降段最低值（rpm）
-static uint16_t heat_speed_max;                                  //转速上升段最高值（rpm）
-static uint8_t heat_speed_valid;                                 //转速检测已初始化
-static uint16_t heat_correct_up_cnt;                             //估算热量偏高的连续次数
-static uint16_t heat_correct_down_cnt;                           //估算热量偏低的连续次数
+static struct {
+    uint32_t sequence;
+    uint8_t pending, one_active, one_heat_counted, jam_retries, heat_session_active;
+    uint16_t ready_ticks, one_ticks, jam_ticks, reverse_ticks;
+    int64_t heat_high_water, heat_progress;
+} shooter_state;
+static uint16_t heat_correct_up_cnt;
 
 typedef struct {
     TickType_t tick;   //本次射击的系统节拍
@@ -171,100 +165,37 @@ static void shooter_fric_speed_update(void) //根据弹速反馈修正摩擦轮�
         SHOOTER_FRIC_RPM_MAX);
 }
 
-static void shooter_heat_update(void) //估算射击热量，计入冷却并校正
+static void shooter_heat_update(int64_t position, uint8_t online)
 {
-    fp32 avg_speed = ((fp32)abs(Shooter_Control.left_fric_motor->speed_rpm) + (fp32)abs(Shooter_Control.right_fric_motor->speed_rpm)) * 0.5f;
-
-    switch(heat_status)
-    {
-        case 0u:
-            if(avg_speed > Shooter_Control.fric_target_rpm - 500.0f)
-            {
-                heat_last_up_flag = heat_up_flag;
-                heat_last_speed = heat_total_speed;
-                heat_total_speed = (uint16_t)avg_speed;
-
-                if(heat_total_speed > heat_last_speed)
-                {
-                    heat_speed_max = heat_total_speed;
-                    heat_up_flag = 1u;
-                }
-                if(heat_total_speed < heat_last_speed)
-                {
-                    heat_speed_min = heat_total_speed;
-                    heat_up_flag = 0u;
-                }
-                if(heat_speed_valid == 0u)
-                {
-                    heat_speed_valid = 1u;
-                    heat_speed_min = heat_total_speed;
-                    heat_speed_max = heat_total_speed;
-                    break;
-                }
-                if(heat_up_flag != 0u && heat_last_up_flag == 0u && Shooter_Control.fric_target_rpm - (fp32)heat_speed_min > SHOOTER_HEAT_DROP_RPM)
-                {
-                    heat_status = 1u;
-                }
-            }
-            else if(Main_Control.Shoot_mode == Shoot_Stop)
-            {
-                heat_status = 2u;
-            }
-        break;
-
-        case 1u:
+    int64_t forward_position = position * SHOOTER_LOADER_DIRECTION;
+    uint8_t requested = (uint8_t)(Main_Control.Shoot_mode == Shoot_Keep || shooter_state.one_active ||
+        shooter_state.pending || Main_Control.single_shot_seq != shooter_state.sequence);
+    if (online == 0u || requested == 0u || shooter_state.heat_session_active == 0u) {
+        shooter_state.heat_high_water = forward_position;
+        shooter_state.heat_progress = 0;
+        shooter_state.heat_session_active = (uint8_t)(online != 0u && requested != 0u);
+    } else if (forward_position > shooter_state.heat_high_water) {
+        /* Only new forward territory counts; backing out and returning to a jam
+         * must neither create fictitious rounds nor reset the retry budget. */
+        shooter_state.heat_progress += forward_position - shooter_state.heat_high_water;
+        shooter_state.heat_high_water = forward_position;
+        const int64_t slot = (int64_t)(SHOOTER_LOADER_COUNTS_PER_SLOT + 0.5f);
+        while (shooter_state.heat_progress >= slot) {
+            shooter_state.heat_progress -= slot;
             Shooter_Control.heat += SHOOTER_HEAT_PER_BULLET;
             shooter_fric_speed_record_shot();
-            heat_status = 0u;
-        break;
-
-        case 2u:
-
-        default:
-            if(Main_Control.Shoot_mode != Shoot_Stop)
-            {
-                heat_status = 0u;
-            }
-        break;
+            if (shooter_state.one_active) shooter_state.one_heat_counted = 1u;
+        }
     }
-
-    if(Shooter_Control.heat > 0.0f)
-    {
-        Shooter_Control.heat -= (fp32)BTB_Message.cooling_value / 500.0f;
-    }
-
-    if(Shooter_Control.heat < 0.0f)
-    {
-        Shooter_Control.heat = 0.0f;
-    }
-
-    if(Shooter_Control.heat - (fp32)BTB_Message.calories >= 5.0f)
-    {
-        heat_correct_up_cnt++;
-    }
-    else
-    {
-        heat_correct_up_cnt = 0u;
-    }
-
-    if(heat_correct_up_cnt >= 250u)
-    {
-        heat_correct_up_cnt = 0u;
-        Shooter_Control.heat = ShooterLimit(Shooter_Control.heat - 5.0f, 0.0f, 1000.0f);
-    }
-
-    if(Shooter_Control.heat - (fp32)BTB_Message.calories <= -5.0f)
-    {
-        heat_correct_down_cnt++;
-    }
-    else
-    {
-        heat_correct_down_cnt = 0u;
-    }
-    if(heat_correct_down_cnt >= 250u)
-    {
-        heat_correct_down_cnt = 0u;
-        Shooter_Control.heat += 5.0f;
+    if (BTB_RefereeIsValid() != 0u && BTB_Message.Shoot_Heat_flag != 0u) {
+        Shooter_Control.heat = fmaxf(0, Shooter_Control.heat - BTB_Message.cooling_value * 0.002f);
+        if (Shooter_Control.heat < (fp32)BTB_Message.calories) Shooter_Control.heat = (fp32)BTB_Message.calories;
+        if (Shooter_Control.heat - BTB_Message.calories >= 5.0f) heat_correct_up_cnt++;
+        else heat_correct_up_cnt = 0u;
+        if (heat_correct_up_cnt >= 250u) {
+            heat_correct_up_cnt = 0u;
+            Shooter_Control.heat = fmaxf((fp32)BTB_Message.calories, Shooter_Control.heat - 5.0f);
+        }
     }
 }
 
@@ -304,156 +235,150 @@ static void shooter_keep_heat_limit_update(void) //根据热量和冷却速率�
                                                         0.0f, SHOOTER_LOADER_RPM);
 }
 
+void Shooter_Init(void)
+{
+    ShooterInit(&Shooter_Control);
+    memset(&shooter_state, 0, sizeof(shooter_state));
+    shooter_state.sequence = Main_Control.single_shot_seq;
+    Shooter_Control.fault = Shooter_Control.loader_busy = Shooter_Control.fric_ready = 0u;
+    heat_correct_up_cnt = 0u;
+}
+
+static void shooter_cancel_motion(uint32_t sequence)
+{
+    shooter_state.sequence = sequence;
+    shooter_state.pending = shooter_state.one_active = 0u;
+    shooter_state.one_ticks = shooter_state.jam_ticks = shooter_state.reverse_ticks = 0u;
+    shooter_state.heat_session_active = 0u;
+    shooter_state.heat_progress = 0;
+    Shooter_Control.loader_busy = 0u;
+    PID_clear(&Shooter_Control.loader_pid);
+}
+
+void Shooter_Step(void)
+{
+    motor_measure_t loader, right, left;
+    Main_Control_t control;
+    taskENTER_CRITICAL();
+    loader = *Shooter_Control.loader_motor;
+    right = *Shooter_Control.right_fric_motor;
+    left = *Shooter_Control.left_fric_motor;
+    control = Main_Control;
+    taskEXIT_CRITICAL();
+
+    uint8_t online = (uint8_t)(loader.init_flag == 0u && right.init_flag == 0u && left.init_flag == 0u);
+    if (online == 0u && control.Control_type == Control_Mode && control.Shoot_mode != Shoot_Stop) {
+        Shooter_Control.fault = 3u;
+    }
+    uint8_t enabled = (uint8_t)(control.Control_type == Control_Mode && MainControl_IsOnline() &&
+                               online && control.Shoot_mode != Shoot_Stop && Shooter_Control.fault != 3u);
+    if (BTB_RefereeIsValid() && BTB_Message.HP_state == 0u) enabled = 0u;
+    shooter_heat_update(loader.total_ecd, online);
+    shooter_fric_speed_update();
+    shooter_keep_heat_limit_update();
+    uint8_t heat_can_fire = shooter_heat_can_fire();
+    uint8_t auto_permitted = (uint8_t)(control.Gimbal_mode != Gimbal_AI ||
+                                      BTB_Message.AI_Fire_Control == 0u || Gimbal_AutoFireReady());
+    fp32 fric_target = enabled ? Shooter_Control.fric_target_rpm : 0;
+    fp32 loader_target = 0;
+    uint8_t speed_ready = (uint8_t)(
+        right.speed_rpm <= -(int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm) &&
+        left.speed_rpm >= (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm));
+    if (enabled && speed_ready) {
+        if (shooter_state.ready_ticks < SHOOTER_FRIC_READY_TICKS) shooter_state.ready_ticks++;
+    } else shooter_state.ready_ticks = 0;
+    Shooter_Control.fric_ready = shooter_state.ready_ticks >= SHOOTER_FRIC_READY_TICKS;
+
+    if (!enabled) {
+        shooter_cancel_motion(control.single_shot_seq);
+        shooter_state.ready_ticks = shooter_state.jam_retries = 0u;
+        /* Require an explicit stop after motor feedback loss. */
+        if (control.Shoot_mode == Shoot_Stop || control.Control_type == Security_Mode) Shooter_Control.fault = 0u;
+        PID_clear(&Shooter_Control.right_fric_pid);
+        PID_clear(&Shooter_Control.left_fric_pid);
+    } else if (!heat_can_fire || !auto_permitted) {
+        shooter_cancel_motion(control.single_shot_seq);
+    } else if (Shooter_Control.fault == 0u) {
+        if (control.single_shot_seq != shooter_state.sequence) {
+            shooter_state.sequence = control.single_shot_seq;
+            shooter_state.pending = 1u;
+        }
+        if (control.Shoot_mode == Shoot_Fric_On && !shooter_state.one_active && !shooter_state.pending) {
+            shooter_state.reverse_ticks = shooter_state.jam_ticks = 0u;
+            shooter_state.jam_retries = 0u;
+        }
+        if (control.Shoot_mode == Shoot_Keep) {
+            shooter_state.pending = shooter_state.one_active = 0u;
+        } else if (shooter_state.pending && !shooter_state.one_active && Shooter_Control.fric_ready) {
+            shooter_state.pending = 0u;
+            shooter_state.one_active = 1u;
+            shooter_state.one_heat_counted = 0u;
+            shooter_state.one_ticks = 0u;
+            Shooter_Control.single_target_ecd = loader.total_ecd +
+                (int64_t)(SHOOTER_LOADER_COUNTS_PER_SLOT + 0.5f) * SHOOTER_LOADER_DIRECTION;
+        }
+        if (shooter_state.reverse_ticks > 0u) {
+            loader_target = SHOOTER_REVERSE_RPM * SHOOTER_LOADER_DIRECTION;
+            shooter_state.reverse_ticks--;
+        } else if (shooter_state.one_active) {
+            if (++shooter_state.one_ticks >= SHOOTER_ONE_TIMEOUT_TICKS) {
+                Shooter_Control.fault = 1u;
+                shooter_cancel_motion(control.single_shot_seq);
+            } else {
+                int64_t error = Shooter_Control.single_target_ecd - loader.total_ecd;
+                if (llabs(error) <= SHOOTER_SINGLE_TOLERANCE_ECD && abs(loader.speed_rpm) < 100) {
+                    if (shooter_state.one_heat_counted == 0u) {
+                        Shooter_Control.heat += SHOOTER_HEAT_PER_BULLET;
+                        shooter_fric_speed_record_shot();
+                    }
+                    shooter_state.heat_session_active = 0u;
+                    shooter_state.heat_progress = 0;
+                    shooter_state.one_active = 0u;
+                    shooter_state.jam_retries = 0u;
+                    PID_clear(&Shooter_Control.loader_pid);
+                } else if (Shooter_Control.fric_ready) {
+                    loader_target = ShooterLimit((fp32)error * 0.3f, -SHOOTER_LOADER_ONE_RPM, SHOOTER_LOADER_ONE_RPM);
+                }
+            }
+        } else if (control.Shoot_mode == Shoot_Keep && Shooter_Control.fric_ready) {
+            loader_target = Shooter_Control.heat_limited_loader_rpm * SHOOTER_LOADER_DIRECTION;
+        }
+        if (fabsf(loader_target) > 500 && abs(loader.speed_rpm) < SHOOTER_JAM_SPEED_RPM &&
+            shooter_state.reverse_ticks == 0u) {
+            if (++shooter_state.jam_ticks > 25u) {
+                shooter_state.jam_ticks = 0u;
+                if (shooter_state.jam_retries >= SHOOTER_MAX_JAM_RETRIES) {
+                    Shooter_Control.fault = 2u;
+                    shooter_cancel_motion(control.single_shot_seq);
+                    loader_target = 0;
+                } else {
+                    shooter_state.jam_retries++;
+                    shooter_state.reverse_ticks = 60u;
+                    loader_target = SHOOTER_REVERSE_RPM * SHOOTER_LOADER_DIRECTION;
+                }
+            }
+        } else shooter_state.jam_ticks = 0u;
+    }
+    Shooter_Control.loader_busy = shooter_state.one_active || shooter_state.pending || shooter_state.reverse_ticks > 0u;
+    Shooter_Control.right_current = enabled ? PID_calc(&Shooter_Control.right_fric_pid, right.speed_rpm, -fric_target) : 0;
+    Shooter_Control.left_current = enabled ? PID_calc(&Shooter_Control.left_fric_pid, left.speed_rpm, fric_target) : 0;
+    Shooter_Control.loader_current = enabled && heat_can_fire && auto_permitted && Shooter_Control.fault == 0u ?
+        PID_calc(&Shooter_Control.loader_pid, loader.speed_rpm, loader_target) : 0;
+    Shooter_Control.loader_current = ShooterLimit(Shooter_Control.loader_current, -10000, 10000);
+    BTB_Message.fric_state = fric_target > 0;
+    BTB_Message.Fire_Control = loader_target * SHOOTER_LOADER_DIRECTION > 0;
+    CAN_cmd_loader(&hfdcan1, (int16_t)Shooter_Control.loader_current);
+    CAN_cmd_friction(&hfdcan2, (int16_t)Shooter_Control.right_current, (int16_t)Shooter_Control.left_current);
+}
+
 void Shooter_Task(void *argument)
 {
-    const TickType_t delay_2ms = pdMS_TO_TICKS(2UL);
+    const TickType_t period = pdMS_TO_TICKS(2UL);
     TickType_t last_wake = xTaskGetTickCount();
-    uint16_t jam_cnt = 0; //连续堵转次数（每次 2 ms）
     (void)argument;
-
-    ShooterInit(&Shooter_Control);
-
-    for(;;)
-    {
-        fp32 fric_target = 0.0f;     //本轮摩擦轮目标转速（rpm）
-        fp32 loader_target = 0.0f;   //本轮拨弹盘目标转速（rpm）
-        uint8_t fire_active = 0u;    //本轮正在拨弹
-        uint8_t heat_can_fire;       //热量是否允许发射
-        uint8_t fric_ready;          //两侧摩擦轮是否均已达速
-
-        shooter_fric_speed_update();
-        fric_ready = (uint8_t)(
-            abs(Shooter_Control.right_fric_motor->speed_rpm) >=
-                (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm) &&
-            abs(Shooter_Control.left_fric_motor->speed_rpm) >=
-                (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm));
-        shooter_heat_update();
-        shooter_keep_heat_limit_update();
-        heat_can_fire = shooter_heat_can_fire();
-
-        if(Main_Control.Control_type == Control_Mode)
-        {
-            if(Main_Control.Shoot_mode != Shoot_Stop)
-            {
-                fric_target = Shooter_Control.fric_target_rpm;
-            }
-
-            if(Main_Control.Shoot_mode == Shoot_Keep && heat_can_fire != 0u)
-            {
-                loader_target = Shooter_Control.heat_limited_loader_rpm;
-                loader_one_active = 0u;
-                shoot_keep = 0u;
-                fire_active = (uint8_t)(loader_target > 0.0f);
-            }
-            else if(Main_Control.Shoot_mode == Shoot_One && heat_can_fire != 0u)
-            {
-                if(loader_one_active == 0u)
-                {
-                    loader_one_active = 1u;
-                    shoot_keep = 1;
-                    fric_ready_seen = fric_ready;
-                    one_shoot_ticks = 0u;
-                }
-                loader_target = SHOOTER_LOADER_ONE_RPM;
-                fire_active = 1u;
-            }
-            else if(shoot_keep != 0u && heat_can_fire != 0u)
-            {
-                loader_target = SHOOTER_LOADER_ONE_RPM;
-                fire_active = 1u;
-            }
-            else if(heat_can_fire == 0u)
-            {
-                loader_one_active = 0u;
-                shoot_keep = 0u;
-                fric_ready_seen = 0u;
-                one_shoot_ticks = 0u;
-            }
-        }
-
-        if(fire_active != 0u && Shooter_Control.loader_motor->speed_rpm > -(int16_t)SHOOTER_JAM_SPEED_RPM && Shooter_Control.loader_motor->speed_rpm < (int16_t)SHOOTER_JAM_SPEED_RPM)
-        {
-            jam_cnt++;
-        }
-        else
-        {
-            jam_cnt = 0;
-        }
-
-        if(jam_cnt > 25u)
-        {
-            reverse_keep = 60u;
-            jam_cnt = 0;
-        }
-        if(reverse_keep > 0u)
-        {
-            loader_target = SHOOTER_REVERSE_RPM;
-            reverse_keep--;
-        }
-
-        Shooter_Control.right_current = PID_calc(&Shooter_Control.right_fric_pid,
-                                                 (fp32)Shooter_Control.right_fric_motor->speed_rpm,
-                                                 -fric_target);
-        Shooter_Control.left_current = PID_calc(&Shooter_Control.left_fric_pid,
-                                                (fp32)Shooter_Control.left_fric_motor->speed_rpm,
-                                                fric_target);
-        Shooter_Control.loader_current = PID_calc(&Shooter_Control.loader_pid,
-                                                  (fp32)Shooter_Control.loader_motor->speed_rpm,
-                                                  loader_target);
-
-        if(Main_Control.Control_type == Security_Mode)
-        {
-            PID_clear(&Shooter_Control.right_fric_pid);
-            PID_clear(&Shooter_Control.left_fric_pid);
-            PID_clear(&Shooter_Control.loader_pid);
-            loader_one_active = 0u;
-            shoot_keep = 0u;
-            fric_ready_seen = 0u;
-            one_shoot_ticks = 0u;
-            reverse_keep = 0u;
-            Shooter_Control.right_current = 0.0f;
-            Shooter_Control.left_current = 0.0f;
-            Shooter_Control.loader_current = 0.0f;
-        }
-
-        if(Main_Control.Shoot_mode == Shoot_Stop)
-        {
-            shoot_keep = 0;
-            loader_one_active = 0u;
-            fric_ready_seen = 0u;
-            one_shoot_ticks = 0u;
-            reverse_keep = 0u;
-        }
-
-        if(shoot_keep != 0u)
-        {
-            if(one_shoot_ticks < SHOOTER_ONE_TIMEOUT_TICKS)
-            {
-                one_shoot_ticks++;
-            }
-            if(fric_ready != 0u)
-            {
-                fric_ready_seen = 1u;
-            }
-
-            if((fric_ready_seen != 0u &&
-                 one_shoot_ticks >= SHOOTER_ONE_MIN_TICKS &&
-                 fric_ready == 0u) ||
-                one_shoot_ticks >= SHOOTER_ONE_TIMEOUT_TICKS)
-            {
-                shoot_keep = 0;
-                loader_one_active = 0u;
-                fric_ready_seen = 0u;
-                one_shoot_ticks = 0u;
-            }
-        }
-
-        BTB_Message.fric_state = (fric_target > 0.0f);
-        BTB_Message.Fire_Control = (loader_target > 0.0f);
-
-        CAN_cmd_loader(&hfdcan1, (int16_t)Shooter_Control.loader_current);
-        CAN_cmd_friction(&hfdcan2,(int16_t)Shooter_Control.right_current,(int16_t)Shooter_Control.left_current);
-
-        vTaskDelayUntil(&last_wake, delay_2ms);
+    Shooter_Init();
+    for (;;) {
+        Shooter_Step();
+        vTaskDelayUntil(&last_wake, period);
     }
 }

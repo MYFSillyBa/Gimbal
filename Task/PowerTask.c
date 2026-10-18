@@ -3,7 +3,7 @@
 #include "task.h"
 #include "cmsis_os2.h"
 
-void Power_Task(void const *argument)
+void Power_Task(void *argument)
 {
     const TickType_t delay_10ms = pdMS_TO_TICKS(10UL);
     TickType_t last_wake = xTaskGetTickCount();
@@ -11,6 +11,9 @@ void Power_Task(void const *argument)
     (void)argument;
 
     for (;;) {
+        taskENTER_CRITICAL();
+        BSP_USART_IMU_Service();
+        taskEXIT_CRITICAL();
         rc_ctrl.heart_beat(&rc_ctrl);
         vt03_ctrl.rc.heart_beat(&vt03_ctrl.rc);
         mpu_data.heart_beat(&mpu_data);

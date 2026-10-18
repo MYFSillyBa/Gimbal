@@ -87,6 +87,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 # selected-file: APP/app_PID.c
 # selected-file: APP/app_PID.h
 # selected-file: APP/struct_typedef.h
+# selected-file: APP/robot_config.h
 # selected-file: APP/Vofa.c
 # selected-file: APP/Vofa.h
 # selected-file: BSP/BSP_FDCAN.c
@@ -119,6 +120,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/APP/app_PID.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/APP/app_PID.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/APP/struct_typedef.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/APP/robot_config.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/APP/Vofa.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/APP/Vofa.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/BSP/BSP_FDCAN.c"

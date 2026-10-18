@@ -34,6 +34,7 @@ static inline PC_DMA_Ranges_t BSP_PC_DMA_Ranges(uint16_t previous, uint16_t posi
     return range;
 }
 void BSP_USART_IMU_Init(uint32_t *buf0, uint32_t *buf1, uint32_t buf_len);
+void BSP_USART_IMU_Service(void);
 
 void bsp_uart_idle_handler(UART_HandleTypeDef *huart);
 void bsp_uart_irq_handler(UART_HandleTypeDef *huart);

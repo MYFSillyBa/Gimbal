@@ -118,6 +118,7 @@ static uint8_t pc_parse_frame(const uint8_t *buf)
     PC_data.pitch_vel = pitch_vel;
     PC_data.yaw_acc = yaw_acc;
     PC_data.pitch_acc = pitch_acc;
+    PC_data.frame_seq++;
     PC_data.PC_AI[1] = yaw;
     PC_data.PC_AI[2] = pitch;
     PC_data.PC_AI[3] = (fp32)buf[6];
@@ -200,7 +201,7 @@ void SendData_PC(void)
 {
     fp32 yaw = mpu_data.USE_GYRO_YAW;
     fp32 pitch = mpu_data.INS_angle[1];
-    if (huart8.gState != HAL_UART_STATE_READY || !isfinite(yaw) ||
+    if (mpu_data.init_flag != 0u || huart8.gState != HAL_UART_STATE_READY || !isfinite(yaw) ||
         !isfinite(pitch) || pitch < -90.0f || pitch >= 166.0f) {
         return;
     }
