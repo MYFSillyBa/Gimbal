@@ -4,7 +4,6 @@
 #include "fdcan.h"
 #include "stdbool.h"
 #include "struct_typedef.h"
-#include "robot_config.h"
 
 #define FDCAN_OFFLINE_MAX       5u
 

@@ -3,7 +3,6 @@
 #include <stddef.h>
 #include <string.h>
 #include <math.h>
-#include "robot_config.h"
 
 __attribute__((section(".AXI_SRAM"), aligned(32)))
 uint8_t imu_rx_buf[2][IMU_RX_BUF_NUM];
@@ -225,9 +224,10 @@ static uint8_t imu_parse_frame(const uint8_t *buf, uint16_t len, IMU_Data_t *imu
     imu->INS_accel[0] = hi83_data.acc_b[0];
     imu->INS_accel[1] = hi83_data.acc_b[1];
     imu->INS_accel[2] = hi83_data.acc_b[2];
-    imu->INS_gyro[0] = hi83_data.gyr_b[ROBOT_IMU_YAW_GYRO_AXIS];
-    imu->INS_gyro[1] = hi83_data.gyr_b[ROBOT_IMU_PITCH_GYRO_AXIS];
-    imu->INS_gyro[2] = hi83_data.gyr_b[ROBOT_IMU_ROLL_GYRO_AXIS];
+    /* HI83 安装方向保持原来的 Z/Y/X，对应云台 yaw/pitch/roll。 */
+    imu->INS_gyro[0] = hi83_data.gyr_b[2];
+    imu->INS_gyro[1] = hi83_data.gyr_b[1];
+    imu->INS_gyro[2] = hi83_data.gyr_b[0];
     imu->INS_angle[2] = hi83_data.rpy[0];
     imu->INS_angle[1] = hi83_data.rpy[1];
     imu->INS_angle[0] = hi83_data.rpy[2];

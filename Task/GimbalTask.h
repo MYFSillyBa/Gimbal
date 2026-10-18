@@ -8,6 +8,8 @@
 
 #define GIMBAL_CONTROL_IMPLEMENTED 1
 
+static const fp32 ROBOT_YAW_MAX_TORQUE = 1.0f; /* Yaw 力矩上限，单位 Nm。 */
+
 typedef struct {
     uint8_t ready;
     fp32 yaw_forward_rad;
@@ -41,13 +43,9 @@ extern volatile uint8_t Gimbal_calibration_result; /* 1=OK, 2=offline, 3=not saf
 
 extern volatile fp32 YAW_ANGLE_PID[5];
 extern volatile fp32 YAW_SPEED_PID[5];
-extern volatile fp32 PITCH_ANGLE_PID[5];
-extern volatile fp32 PITCH_SPEED_PID[5];
 
 extern volatile fp32 YAW_AI_ANGLE_PID[5];
 extern volatile fp32 YAW_AI_SPEED_PID[5];
-extern volatile fp32 PITCH_AI_ANGLE_PID[5];
-extern volatile fp32 PITCH_AI_SPEED_PID[5];
 
 extern volatile fp32 PITCH_MIT_PARAM[3];
 extern volatile fp32 PITCH_MIT_ANGLE_PID[5];
@@ -60,7 +58,6 @@ extern volatile uint8_t Gimbal_left_90_active;
 void GimbalTask(void *argument);
 void Gimbal_RequestLeft90Toggle(void);
 void Gimbal_Init(void);
-void Gimbal_Step(void);
 uint8_t Gimbal_AutoFireReady(void);
 uint8_t Gimbal_IsCalibrated(void);
 fp32 Gimbal_GetYawForwardRad(void);
