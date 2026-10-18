@@ -7,6 +7,16 @@
 #include <math.h>
 #include <string.h>
 
+typedef enum
+{
+    mid = 0,
+    down = 1,
+    up = 2
+} Pitch_fold_t;
+
+fp32 pitch_fold_length = 0.0f;
+Pitch_fold_t pitch_fold_flag = mid;
+
 static const fp32 RAD_TO_DEG = 57.2957795f;
 enum
 {
@@ -64,6 +74,44 @@ static struct
 } calibration_capture;
 static const fp32 yaw_ff[6] = {0.1f, 1, yaw_max_speed_dps, 0, 1, 0};
 static const fp32 pitch_ff[6] = {0.1f, 1, pitch_max_speed_dps / RAD_TO_DEG, 0, 1, 0};
+
+/*检测Pitch折叠按键是否按下，并更新对应状态*/
+static void Is_pitchfoldKEY_pressed(void)
+{
+  pitch_fold_flag = mid;
+  if((!MainControl_KeyCheck(KEY_Q)&&MainControl_KeyCheck(KEY_E)) || (MainControl_KeyCheck(KEY_Q)&&MainControl_KeyCheck(KEY_E))) //Q&E或E
+  {
+    pitch_fold_flag = down;
+  }
+  else if(MainControl_KeyCheck(KEY_Q)&&!MainControl_KeyCheck(KEY_E))   //Q
+  {
+    pitch_fold_flag = up;
+  }
+  else
+  {
+    pitch_fold_flag = mid;
+  }
+}
+
+/*计算Pitch折叠长度并更新*/
+void Pitch_Fold_cal(void)
+{
+  Is_pitchfoldKEY_pressed();
+  switch(pitch_fold_flag)
+  {
+    case up:
+      pitch_fold_length += 5.0f;
+    break;
+
+    case down:
+      pitch_fold_length -= 5.0f;
+    break;
+
+    case mid:
+    default:
+    pitch_fold_length += 0.0f;
+  }
+}
 
 /* 限制有限数值范围，非有限输入返回零。 */
 static fp32 limit(fp32 value, fp32 minimum, fp32 maximum)
