@@ -41,17 +41,43 @@ int main(void)
     CHECK(loader_command==0 && left_command==0 && right_command==0, "live remote loss zeros shooter without waiting for mode task");
 #ifdef SHOOTER_CONTROL_IMPLEMENTED
     remote_online=1; Main_Control.Shoot_mode=Shoot_Fric_On; Shooter_Init();
-    shooter_motor[1].speed_rpm=-6500; shooter_motor[2].speed_rpm=6500;
-    for(unsigned i=0;i<15;i++) Shooter_Step();
     Main_Control.single_shot_seq++; Main_Control.Shoot_mode=Shoot_One; Shooter_Step();
-    CHECK(Shooter_Control.loader_busy && loader_command>0, "ready single shot begins one indexed move");
-    int64_t target=Shooter_Control.single_target_ecd;
-    CHECK(target==24576, "12-slot 36:1 disk advances exactly three rotor turns per shot");
-    shooter_motor[0].total_ecd=target; shooter_motor[0].speed_rpm=0; Shooter_Step();
-    CHECK(!Shooter_Control.loader_busy && loader_command==0, "single shot stops at one-slot target");
-    CHECK(Shooter_Control.heat>9 && Shooter_Control.heat<10.1f, "exact one-slot completion must not double-count heat");
+    CHECK(Shooter_Control.loader_busy && Shooter_Control.loader_pid.set==2000,
+          "legacy single shot starts immediately at fixed RPM before friction spinup");
+    shooter_motor[0].total_ecd=24576; shooter_motor[0].speed_rpm=2000; Shooter_Step();
+    CHECK(Shooter_Control.loader_busy && Shooter_Control.loader_pid.set==2000,
+          "one encoder slot alone cannot end a legacy single shot");
+    shooter_motor[1].speed_rpm=-6500; shooter_motor[2].speed_rpm=6500;
+    for(unsigned i=0;i<5;i++) Shooter_Step();
+    shooter_motor[1].speed_rpm=-6400; shooter_motor[0].speed_rpm=0; Shooter_Step();
+    CHECK(!Shooter_Control.loader_busy && loader_command==0,
+          "a previously ready friction wheel dropping speed completes the shot");
+    CHECK(Shooter_Control.heat>9 && Shooter_Control.heat<10.1f,
+          "encoder heat estimate and drop completion cannot double-count one round");
     for(unsigned i=0;i<20;i++) Shooter_Step();
     CHECK(!Shooter_Control.loader_busy && loader_command==0, "held Shoot_One cannot repeat the same request");
+    Main_Control.Shoot_mode=Shoot_Fric_On; Shooter_Init();
+    shooter_motor[1].speed_rpm=-6500; shooter_motor[2].speed_rpm=6500;
+    Main_Control.single_shot_seq++; Main_Control.Shoot_mode=Shoot_One; Shooter_Step();
+    shooter_motor[1].speed_rpm=-6400;
+    for(unsigned i=0;i<SHOOTER_ONE_MIN_TICKS-2;i++) Shooter_Step();
+    CHECK(Shooter_Control.loader_busy, "friction drop cannot complete a shot before 10 ms");
+    Shooter_Step(); CHECK(!Shooter_Control.loader_busy, "drop can complete after the 10 ms minimum");
+    Main_Control.Shoot_mode=Shoot_Fric_On; Shooter_Init();
+    shooter_motor[1].speed_rpm=-6400; shooter_motor[0].speed_rpm=2000;
+    Main_Control.single_shot_seq++; Main_Control.Shoot_mode=Shoot_One; Shooter_Step();
+    for(unsigned i=0;i<SHOOTER_ONE_TIMEOUT_TICKS-2;i++) Shooter_Step();
+    CHECK(Shooter_Control.loader_busy, "single shot without any ready observation waits until timeout");
+    Shooter_Step();
+    CHECK(!Shooter_Control.loader_busy && Shooter_Control.fault==0,
+          "500 ms single-shot timeout exits normally without fault latch");
+    Main_Control.Shoot_mode=Shoot_Fric_On; Shooter_Init();
+    shooter_motor[1].speed_rpm=-6500; shooter_motor[0].speed_rpm=0;
+    Main_Control.single_shot_seq++; Main_Control.Shoot_mode=Shoot_One; Shooter_Step();
+    for(unsigned i=0;i<SHOOTER_ONE_TIMEOUT_TICKS-1;i++) Shooter_Step();
+    CHECK(!Shooter_Control.loader_busy && Shooter_Control.fault==0 && shooter_state.reverse_ticks==0,
+          "legacy single-shot timeout includes jam reversal time");
+    shooter_motor[0].speed_rpm=0; shooter_motor[1].speed_rpm=-6500;
     Main_Control.Shoot_mode=Shoot_Keep; referee_online=0; Shooter_Step();
     CHECK(loader_command==0, "referee data loss cancels firing");
     referee_online=1; Main_Control.Gimbal_mode=Gimbal_AI; BTB_Message.AI_Fire_Control=1; auto_ready=0;
@@ -90,11 +116,12 @@ int main(void)
     for(unsigned i=0;i<12;i++) Shooter_Step();
     for(unsigned shot=0;shot<3;shot++) {
         Main_Control.single_shot_seq++; Main_Control.Shoot_mode=Shoot_One; Shooter_Step();
-        shooter_motor[0].total_ecd=Shooter_Control.single_target_ecd-32;
-        shooter_motor[0].speed_rpm=0; Shooter_Step();
+        for(unsigned i=0;i<5;i++) Shooter_Step();
+        shooter_motor[1].speed_rpm=-6400; Shooter_Step();
+        shooter_motor[1].speed_rpm=-6500;
         Main_Control.Shoot_mode=Shoot_Fric_On; Shooter_Step();
     }
-    CHECK(Shooter_Control.heat>25, "every successful tolerance-completed single shot contributes heat exactly once");
+    CHECK(Shooter_Control.heat>25, "every friction-drop-completed single shot contributes heat exactly once");
 #endif
     printf("shooter: %u failure(s)\n",failures); return failures != 0;
 }

@@ -20,7 +20,7 @@ static const fp32 Loader_PID[5] = {15.0f, 0.0f, 20.0f, 10000.0f, 2000.0f};   //æ
 
 static struct {
     uint32_t sequence;
-    uint8_t pending, one_active, one_heat_counted, jam_retries, heat_session_active;
+    uint8_t pending, one_active, one_heat_counted, one_fric_ready_seen, jam_retries, heat_session_active;
     uint16_t ready_ticks, one_ticks, jam_ticks, reverse_ticks;
     int64_t heat_high_water, heat_progress;
 } shooter_state;
@@ -248,6 +248,7 @@ static void shooter_cancel_motion(uint32_t sequence)
 {
     shooter_state.sequence = sequence;
     shooter_state.pending = shooter_state.one_active = 0u;
+    shooter_state.one_fric_ready_seen = 0u;
     shooter_state.one_ticks = shooter_state.jam_ticks = shooter_state.reverse_ticks = 0u;
     shooter_state.heat_session_active = 0u;
     shooter_state.heat_progress = 0;
@@ -284,6 +285,11 @@ void Shooter_Step(void)
     uint8_t speed_ready = (uint8_t)(
         right.speed_rpm <= -(int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm) &&
         left.speed_rpm >= (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm));
+    /* Original single-shot detector uses instantaneous speed magnitudes.
+     * The signed, sustained-ready interlock above remains for continuous fire. */
+    uint8_t one_fric_ready = (uint8_t)(
+        abs(right.speed_rpm) >= (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm) &&
+        abs(left.speed_rpm) >= (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm));
     if (enabled && speed_ready) {
         if (shooter_state.ready_ticks < SHOOTER_FRIC_READY_TICKS) shooter_state.ready_ticks++;
     } else shooter_state.ready_ticks = 0;
@@ -309,37 +315,38 @@ void Shooter_Step(void)
         }
         if (control.Shoot_mode == Shoot_Keep) {
             shooter_state.pending = shooter_state.one_active = 0u;
-        } else if (shooter_state.pending && !shooter_state.one_active && Shooter_Control.fric_ready) {
+        } else if (shooter_state.pending && !shooter_state.one_active) {
             shooter_state.pending = 0u;
             shooter_state.one_active = 1u;
             shooter_state.one_heat_counted = 0u;
+            shooter_state.one_fric_ready_seen = one_fric_ready;
             shooter_state.one_ticks = 0u;
-            Shooter_Control.single_target_ecd = loader.total_ecd +
-                (int64_t)(SHOOTER_LOADER_COUNTS_PER_SLOT + 0.5f) * SHOOTER_LOADER_DIRECTION;
+        }
+        if (shooter_state.one_active) {
+            /* As in the reference: run at fixed RPM, observe ready -> not ready,
+             * and count the entire execution time, including jam reversal. */
+            if (one_fric_ready) shooter_state.one_fric_ready_seen = 1u;
+            shooter_state.one_ticks++;
+            uint8_t shot_detected = (uint8_t)(shooter_state.one_fric_ready_seen &&
+                shooter_state.one_ticks >= SHOOTER_ONE_MIN_TICKS && !one_fric_ready);
+            if (shot_detected || shooter_state.one_ticks >= SHOOTER_ONE_TIMEOUT_TICKS) {
+                if (shot_detected && !shooter_state.one_heat_counted) {
+                    Shooter_Control.heat += SHOOTER_HEAT_PER_BULLET;
+                    shooter_fric_speed_record_shot();
+                }
+                shooter_state.heat_session_active = 0u;
+                shooter_state.heat_progress = 0;
+                shooter_state.one_active = shooter_state.one_fric_ready_seen = 0u;
+                shooter_state.reverse_ticks = shooter_state.jam_ticks = shooter_state.one_ticks = 0u;
+                shooter_state.jam_retries = 0u;
+                PID_clear(&Shooter_Control.loader_pid);
+            }
         }
         if (shooter_state.reverse_ticks > 0u) {
             loader_target = SHOOTER_REVERSE_RPM * SHOOTER_LOADER_DIRECTION;
             shooter_state.reverse_ticks--;
         } else if (shooter_state.one_active) {
-            if (++shooter_state.one_ticks >= SHOOTER_ONE_TIMEOUT_TICKS) {
-                Shooter_Control.fault = 1u;
-                shooter_cancel_motion(control.single_shot_seq);
-            } else {
-                int64_t error = Shooter_Control.single_target_ecd - loader.total_ecd;
-                if (llabs(error) <= SHOOTER_SINGLE_TOLERANCE_ECD && abs(loader.speed_rpm) < 100) {
-                    if (shooter_state.one_heat_counted == 0u) {
-                        Shooter_Control.heat += SHOOTER_HEAT_PER_BULLET;
-                        shooter_fric_speed_record_shot();
-                    }
-                    shooter_state.heat_session_active = 0u;
-                    shooter_state.heat_progress = 0;
-                    shooter_state.one_active = 0u;
-                    shooter_state.jam_retries = 0u;
-                    PID_clear(&Shooter_Control.loader_pid);
-                } else if (Shooter_Control.fric_ready) {
-                    loader_target = ShooterLimit((fp32)error * 0.3f, -SHOOTER_LOADER_ONE_RPM, SHOOTER_LOADER_ONE_RPM);
-                }
-            }
+            loader_target = SHOOTER_LOADER_ONE_RPM * SHOOTER_LOADER_DIRECTION;
         } else if (control.Shoot_mode == Shoot_Keep && Shooter_Control.fric_ready) {
             loader_target = Shooter_Control.heat_limited_loader_rpm * SHOOTER_LOADER_DIRECTION;
         }

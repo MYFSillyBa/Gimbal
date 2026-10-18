@@ -45,7 +45,6 @@
 #define SHOOTER_LOADER_DIRECTION     1
 #define SHOOTER_FRIC_READY_TICKS     10u /* Both wheels ready continuously for 20 ms. */
 #define SHOOTER_MAX_JAM_RETRIES       3u
-#define SHOOTER_SINGLE_TOLERANCE_ECD 64
 
 typedef struct {
     motor_measure_t *loader_motor;            //拨弹电机反馈
@@ -60,9 +59,8 @@ typedef struct {
     fp32 heat;                                //当前估算热量
     fp32 heat_limited_loader_rpm;             //热量限制后的连发拨弹转速（rpm）
     fp32 fric_target_rpm;                     //弹速模型给出的摩擦轮目标转速（rpm）
-    int64_t single_target_ecd;                //单发电机轴编码器目标
     uint8_t loader_busy, fric_ready;
-    uint8_t fault; /* 0=normal, 1=single timeout, 2=jam retry limit, 3=offline; Shoot_Stop clears. */
+    uint8_t fault; /* 0=normal, 2=jam retry limit, 3=offline; Shoot_Stop clears. */
 } Shooter_Control_t;
 
 extern Shooter_Control_t Shooter_Control;
