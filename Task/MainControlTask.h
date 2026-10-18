@@ -3,6 +3,9 @@
 
 #include "main.h"
 #include "struct_typedef.h"
+#include "ChassisTask.h"
+#include "GimbalTask.h"
+#include "app_DBUS.h"
 
 typedef enum {
     Chassis_Follow = 0,
@@ -42,6 +45,21 @@ typedef struct {
     int16_t remote_gyro_vz; /* VT03 N 档的小陀螺旋转速度，沿用原按键工程 ±5000。 */
 } Main_Control_t;
 
+typedef struct {
+    int16_t chassis_x;
+    int16_t chassis_y;
+    int16_t yaw;
+    int16_t pitch; /* 转为原控制算法的输入方向；VT03 Pitch 与 DT7 相反。 */
+} MainControl_StickInput_t;
+
 extern Main_Control_t Main_Control;
+
+RC_ctrl_t *MainControl_GetNowInput(void);
+uint8_t MainControl_IsOnline(void);
+MainControl_StickInput_t MainControl_GetStickInput(void);
+uint8_t MainControl_IsKMOnline(void);
+uint8_t MainControl_KeyCheck(uint16_t key);
+uint8_t MainControl_ISVT03Online(void);
+void MainControl_Task(void *argument);
 
 #endif /* __MAINCONTROLTASK_H__ */

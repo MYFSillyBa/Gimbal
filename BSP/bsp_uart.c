@@ -8,9 +8,11 @@
 #include "app_DBUS.h"
 #include "app_IMU.h"
 #include "app_PC.h"
+#include "stm32h723xx.h"
 
 /* ----------------------- External HAL handles ----------------------------- */
 extern UART_HandleTypeDef huart2;
+extern UART_HandleTypeDef huart4;
 extern UART_HandleTypeDef huart8;
 extern UART_HandleTypeDef huart10;
 
@@ -221,7 +223,7 @@ void BSP_USART_PC_Service(void)
 
 void BSP_USART_IMU_Init(uint32_t *buf0, uint32_t *buf1, uint32_t buf_len)
 {
-    USART_RxDMA_MultiBuffer_Init(&huart8, buf0, buf1, buf_len);
+    USART_RxDMA_MultiBuffer_Init(&huart4, buf0, buf1, buf_len);
 }
 
 /* ===================================================================
@@ -423,12 +425,12 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
     if (huart->Instance == USART2) {
         return;
-    } else if (huart->Instance == USART3) {
+    } else if (huart->Instance == USART10) {
         USER_USART_DBUS_RxHandler(huart, Size);
-    } else if (huart->Instance == USART6) {
+    } else if (huart->Instance == UART8) {
         USER_USART_PC_RxHandler(huart, Size);
         return; /* 循环 DMA 不停、不重装；HT/TC/IDLE 共用写入位置。 */
-    } else if (huart->Instance == UART8) {
+    } else if (huart->Instance == UART4) {
         USER_USART_IMU_RxHandler(huart, Size);
     } else {
         return;
@@ -442,7 +444,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == USART6) {
+    if (huart->Instance == UART8) {
         app_PC_rx_error();
         pc_dma_restart_pending = 1u;
         /* HAL 错误处理结束后，在心跳任务重启，避免与 DMA abort 回调竞争。 */

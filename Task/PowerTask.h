@@ -8,4 +8,6 @@
 #include "app_IMU.h"
 #include "app_PC.h"
 
+void Power_Task(void const *argument);
+
 #endif /* __POWERTASK_H__ */
