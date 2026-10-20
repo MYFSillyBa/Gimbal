@@ -2,17 +2,18 @@
 
 ## 硬件配置
 
-Yaw 和 Pitch 均使用 DM4310。
+Yaw、Pitch 和折叠电机均使用 DM4310；折叠电机本次接入通信与反馈，动作控制尚未接入。
 
 | 功能 | 总线 | 电机设置 | 接收/反馈 ID |
 | --- | --- | --- | --- |
 | Yaw | CAN1 | DM4310，MIT 模式，CAN ID 1、Master ID 0x11 | 发送 0x01，反馈 0x11 |
-| Pitch | CAN1 | DM4310，MIT 模式，CAN ID 2、Master ID 0x12 | 发送 0x02，反馈 0x12 |
+| Pitch | CAN3 | DM4310，MIT 模式，CAN ID 2、Master ID 0x12 | 发送 0x02，反馈 0x12 |
+| 折叠 | CAN3 | DM4310，MIT 模式，CAN ID 3、Master ID 0x13 | 发送 0x03，反馈 0x13 |
 | 拨弹 | CAN1 | M2006 + C610，ID 1，原厂 36:1，直连 12 槽拨弹盘 | 控制 0x200，反馈 0x201 |
 | 右摩擦轮 | CAN2 | 无减速箱 M3508 + C620，ID 2 | 控制 0x200，反馈 0x202 |
 | 左摩擦轮 | CAN2 | 无减速箱 M3508 + C620，ID 3 | 控制 0x200，反馈 0x203 |
 
-三路 CAN 的现有配置均为 1 Mbps。DM 的 P_MAX/V_MAX/T_MAX 可在调参助手修改，必须与 BSP_FDCAN.h 的 P/V/T 范围一致；本次保留原有 ±6.28319 rad、±30 rad/s、±10 N.m 映射。反馈与 MIT 指令均使用电机协议的输出轴坐标，不再额外乘减速比。CAN3 不再把测试电机的反馈写进正式 Pitch 数据。
+三路 CAN 的现有配置均为 1 Mbps。DM 的 P_MAX/V_MAX/T_MAX 可在调参助手修改，必须与 BSP_FDCAN.h 的 P/V/T 范围一致；本次保留原有 ±6.28319 rad、±30 rad/s、±10 N.m 映射。反馈与 MIT 指令均使用电机协议的输出轴坐标，不再额外乘减速比。CAN3 分别接收 Pitch 和折叠反馈，CAN1 不再接收 Pitch 反馈。
 
 VT03 使用 USART2，HI83 使用 UART4，视觉使用 UART8。DBUS 驱动保留，但本赛季不参与操作源选择。VT03 CRC 策略维持原工程的 VT03_REQUIRE_CRC 配置，尚未用实机确认该校验变体。
 
@@ -29,7 +30,7 @@ VT03 使用 USART2，HI83 使用 UART4，视觉使用 UART8。DBUS 驱动保留�
 
 命令 5 清除本次标定。结果码：1 成功，2 电机或 IMU 未在线，3 未在安全模式，4 采点顺序错误，5 限位范围不合法。采点使用电机反馈与 IMU，不发送自动寻限位或改写电机零点的指令。
 
-需要观察的反馈：gimbal_motor[0] 为 Pitch，gimbal_motor[1] 为 Yaw；DM_ecd 单位 rad，DM_speed_rpm 虽沿用旧名字，实际单位是协议的 rad/s。mpu_data.INS_angle 为 yaw/pitch/roll、单位 deg，INS_gyro 为 rad/s。默认 HI83 gyro 轴对应 Z/Y/X，可在 robot_config.h 修改。
+需要观察的反馈：gimbal_motor[0] 为 Pitch，gimbal_motor[1] 为 Yaw，gimbal_motor[2] 为折叠电机；DM_ecd 单位 rad，DM_speed_rpm 虽沿用旧名字，实际单位是协议的 rad/s。mpu_data.INS_angle 为 yaw/pitch/roll、单位 deg，INS_gyro 为 rad/s。默认 HI83 gyro 轴对应 Z/Y/X，可在 app_IMU.c 修改。
 
 标定值暂存在 RAM，复位后不会保留。确认采点正确后，将 Gimbal_Calibration 中的 yaw_forward_rad、pitch_level_rad、pitch_min_deg、pitch_max_deg、pitch_encoder_sign、imu_pitch_sign、imu_pitch_zero_deg 对应填入 robot_config.h，最后将 ROBOT_GIMBAL_CALIBRATED 设为 1 并重新编译。底盘跟随直接使用同一份 yaw_forward_rad。
 

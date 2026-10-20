@@ -31,12 +31,14 @@
 #define BTB_REFEREE_TIMEOUT_MS  100u
 #define BTB_BULLET_SPEED_SEQ_MASK 0x02u /* chassis -> gimbal, data[0] bit 1 */
 
-/* Yaw DM4310 keeps the existing MIT IDs and mapping ranges above. */
+/*Yaw接CAN1，Pitch和折叠电机接CAN3，均沿用DM4310 MIT协议*/
 #define CAN1_DM_YAW_TX_ID       0x01u
 #define CAN1_DM_YAW_RX_ID       0x11u
 
-#define CAN1_DM_PITCH_TX_ID     0x02u
-#define CAN1_DM_PITCH_RX_ID     0x12u
+#define CAN3_DM_PITCH_TX_ID     0x02u
+#define CAN3_DM_PITCH_RX_ID     0x12u
+#define CAN3_DM_FOLD_TX_ID      0x03u
+#define CAN3_DM_FOLD_RX_ID      0x13u
 
 /* DJI motors: CAN1 has loader 2006, CAN2 has two friction wheels. */
 #define CAN1_LOADER_RX_ID       0x201u
@@ -131,7 +133,7 @@ extern volatile uint32_t g_fdcan_tx_error_count;
 extern volatile uint32_t g_fdcan_tx_last_error_id;
 extern volatile HAL_StatusTypeDef g_fdcan_tx_last_status;
 extern BTB_Message_struct BTB_Message;
-extern motor_measure_t gimbal_motor[2];
+extern motor_measure_t gimbal_motor[3]; /*0 Pitch，1 Yaw，2 折叠*/
 extern motor_measure_t shooter_motor[3];
 
 void FDCAN_filter_Init(void);
@@ -156,6 +158,7 @@ int float_to_uint(float x, float x_min, float x_max, int bits);
 
 motor_measure_t *get_Gimbal_pitch_motor_measure_point(void);
 motor_measure_t *get_Gimbal_yaw_motor_measure_point(void);
+motor_measure_t *get_Gimbal_fold_motor_measure_point(void);
 motor_measure_t *get_Shooter_loader_motor_measure_point(void);
 motor_measure_t *get_Shooter_right_motor_measure_point(void);
 motor_measure_t *get_Shooter_left_motor_measure_point(void);

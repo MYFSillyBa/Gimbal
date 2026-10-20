@@ -11,7 +11,7 @@ static void power_update_device_heartbeats(void)
     PC_data.heart_beat(&PC_data);
     BTB_Message.heart_beat(&BTB_Message);
 
-    for (uint8_t i = 0; i < 2u; i++)
+    for (uint8_t i = 0; i < 3u; i++)
     {
         gimbal_motor[i].heart_beat(&gimbal_motor[i]);
     }

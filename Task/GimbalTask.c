@@ -9,13 +9,19 @@
 
 typedef enum
 {
-    mid = 0,
-    down = 1,
-    up = 2
-} Pitch_fold_t;
+    mid = 0,   /*保持不变*/
+    down = 1,  /*下降*/
+    up = 2     /*上升*/
+} Pitch_fold_t;  /*折叠云台状态*/
 
-fp32 pitch_fold_length = 0.0f;
+fp32 pitch_fold_length = 0.0f;    /*折叠云台上下高度*/
 Pitch_fold_t pitch_fold_flag = mid;
+
+fp32 fold_lower_limit = 0.0f;  /*折叠云台下限位*/
+fp32 fold_high_limit = 0.0f;   /*折叠云台上限位*/
+
+fp32 pitch_prefold_limit[2] = {0.0f,0.0f};   /*pitch折叠前上、下限位*/
+fp32 pitch_afterfold_limit[2] = {0.0f,0.0f}; /*pitch折叠后上、下限位*/
 
 static const fp32 RAD_TO_DEG = 57.2957795f;
 enum
@@ -63,6 +69,7 @@ volatile Gimbal_Calibration_t Gimbal_Calibration = {
 Gimbal_Control_t Gimbal_Control;
 
 extern FDCAN_HandleTypeDef hfdcan1;
+extern FDCAN_HandleTypeDef hfdcan3;
 static uint8_t enable_sent, previous_ai, service_divider;
 static uint16_t rearm_ticks, turn_ticks;
 static fp32 turn_remaining;
@@ -353,7 +360,7 @@ static uint8_t gimbal_output_allowed(const gimbal_frame_t *frame)
 static void gimbal_stop(const gimbal_frame_t *frame)
 {
     CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_YAW_TX_ID);
-    CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_PITCH_TX_ID);
+    CAN_cmd_dm_disable(&hfdcan3, CAN3_DM_PITCH_TX_ID);
     enable_sent = 0u;
     previous_ai = 0u;
     rearm_ticks = 0u;
@@ -377,7 +384,7 @@ static uint8_t gimbal_rearm(const gimbal_frame_t *frame)
     {
         sync_target(frame->yaw_feedback, frame->pitch_feedback);
         CAN_cmd_dm_enable(&hfdcan1, CAN1_DM_YAW_TX_ID);
-        CAN_cmd_dm_enable(&hfdcan1, CAN1_DM_PITCH_TX_ID);
+        CAN_cmd_dm_enable(&hfdcan3, CAN3_DM_PITCH_TX_ID);
         enable_sent = 1u;
         rearm_ticks = 0u;
     }
@@ -388,10 +395,10 @@ static uint8_t gimbal_rearm(const gimbal_frame_t *frame)
         if ((rearm_ticks % 25u) == 0u)
         {
             CAN_cmd_dm_enable(&hfdcan1, CAN1_DM_YAW_TX_ID);
-            CAN_cmd_dm_enable(&hfdcan1, CAN1_DM_PITCH_TX_ID);
+            CAN_cmd_dm_enable(&hfdcan3, CAN3_DM_PITCH_TX_ID);
         }
         CAN_cmd_dm_mit_current(&hfdcan1, CAN1_DM_YAW_TX_ID, 0);
-        CAN_cmd_dm_mit_current(&hfdcan1, CAN1_DM_PITCH_TX_ID, 0);
+        CAN_cmd_dm_mit_current(&hfdcan3, CAN3_DM_PITCH_TX_ID, 0);
         rearm_ticks++;
         return 0u;
     }
@@ -565,7 +572,7 @@ static void gimbal_calculate_pitch(gimbal_frame_t *frame, const PC_Feedforward_t
 static void gimbal_send_motor_commands(const gimbal_frame_t *frame)
 {
     CAN_cmd_dm_mit_current(&hfdcan1, CAN1_DM_YAW_TX_ID, Gimbal_Control.yaw_torque);
-    CAN_cmd_dm_mit(&hfdcan1, CAN1_DM_PITCH_TX_ID, frame->pitch_position, frame->pitch_velocity,
+    CAN_cmd_dm_mit(&hfdcan3, CAN3_DM_PITCH_TX_ID, frame->pitch_position, frame->pitch_velocity,
                    limit(PITCH_MIT_PARAM[0], 0, 500), limit(PITCH_MIT_PARAM[1], 0.05f, 5),
                    frame->pitch_torque);
 }

@@ -15,12 +15,12 @@ static jmp_buf task_exit;
 static uint32_t tick;
 static RC_ctrl_t remote;
 static uint8_t online=1, referee_valid=1;
-motor_measure_t gimbal_motor[2];
+motor_measure_t gimbal_motor[3];
 Main_Control_t Main_Control;
 IMU_Data_t mpu_data;
 PC_Data_t PC_data;
 BTB_Message_struct BTB_Message;
-FDCAN_HandleTypeDef hfdcan1={FDCAN1};
+FDCAN_HandleTypeDef hfdcan1={FDCAN1}, hfdcan3={FDCAN3};
 #define CHECK(c,m) do { if (!(c)) { printf("FAIL: %s\n",m); failures++; } } while (0)
 TickType_t xTaskGetTickCount(void) { return tick; }
 uint32_t HAL_GetTick(void) { return tick; }

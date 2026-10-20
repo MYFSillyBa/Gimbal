@@ -14,10 +14,11 @@ static void get_motor_measure_dm(motor_measure_t *motor, const uint8_t data[8]);
 static void update_loader_round(motor_measure_t *motor);
 static void fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, const uint8_t data[8]);
 
-motor_measure_t gimbal_motor[2] = {
+motor_measure_t gimbal_motor[3] = {
     /* No feedback has arrived at boot, so keep the gimbal inhibited until it does. */
     [0] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
     [1] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
+    [2] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
 };
 
 motor_measure_t shooter_motor[3] = {
@@ -254,11 +255,6 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
                 btb_referee_seen = 1u;
                 break;
 
-            case CAN1_DM_PITCH_RX_ID:
-                get_motor_measure_dm(&gimbal_motor[0], rx_data);
-                motor_clear_cnt(&gimbal_motor[0]);
-                break;
-
             case CAN1_DM_YAW_RX_ID:
                 get_motor_measure_dm(&gimbal_motor[1], rx_data);
                 motor_clear_cnt(&gimbal_motor[1]);
@@ -283,6 +279,21 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
             case CAN2_FRIC_LEFT_RX_ID:
                 get_motor_measure_dji(&shooter_motor[2], rx_data);
                 motor_clear_cnt(&shooter_motor[2]);
+                break;
+
+            default:
+                break;
+            }
+        } else if (hfdcan->Instance == FDCAN3) {
+            switch (rx_header.Identifier) {
+            case CAN3_DM_PITCH_RX_ID:
+                get_motor_measure_dm(&gimbal_motor[0], rx_data);
+                motor_clear_cnt(&gimbal_motor[0]);
+                break;
+
+            case CAN3_DM_FOLD_RX_ID:
+                get_motor_measure_dm(&gimbal_motor[2], rx_data);
+                motor_clear_cnt(&gimbal_motor[2]);
                 break;
 
             default:
@@ -503,6 +514,12 @@ motor_measure_t *get_Gimbal_pitch_motor_measure_point(void)
 motor_measure_t *get_Gimbal_yaw_motor_measure_point(void)
 {
     return &gimbal_motor[1];
+}
+
+/*获取折叠电机反馈*/
+motor_measure_t *get_Gimbal_fold_motor_measure_point(void)
+{
+    return &gimbal_motor[2];
 }
 
 motor_measure_t *get_Shooter_loader_motor_measure_point(void)

@@ -12,7 +12,7 @@ static jmp_buf task_exit;
 static uint32_t tick;
 static unsigned left90_requests;
 static uint8_t calibrated;
-motor_measure_t gimbal_motor[2];
+motor_measure_t gimbal_motor[3];
 static BTB_Message_struct chassis_sent;
 RC_ctrl_t rc_ctrl;
 PC_Data_t PC_data;
