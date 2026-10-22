@@ -8,6 +8,7 @@ static fp32 key_vx;
 static fp32 key_vy;
 static fp32 gyro_phase;
 
+/*底盘跟随PID*/
 static const fp32 Chassis_Follow_PID[5] = {-18.0f, 0.0f, -70.0f, 5100.0f, 2000.0f};
 
 Chassis_Control_t Chassis_Control;
@@ -82,7 +83,8 @@ static fp32 wrap_pi(fp32 angle)
 /* 检查 Yaw 反馈在线且机械标定有效。 */
 static uint8_t chassis_yaw_online(const Chassis_Control_t *ctrl)
 {
-    return (uint8_t)(ctrl->yaw_motor != NULL && ctrl->yaw_motor->init_flag == 0u && Gimbal_IsCalibrated());
+    return (uint8_t)(ctrl->yaw_motor != NULL && ctrl->yaw_motor->init_flag == 0u &&
+                     isfinite(ctrl->yaw_motor->DM_ecd) && Gimbal_IsCalibrated());
 }
 
 /* 根据掉头和左转状态计算当前跟随中位。 */
@@ -218,22 +220,17 @@ static void chassis_read_translation(fp32 *vx, fp32 *vy)
     }
 }
 
-/* 根据 Yaw 姿态计算底盘坐标系下的三轴指令。 */
+/*按枪口方向生成底盘三轴指令，Yaw失效时撤销运动许可*/
 static void chassis_update_body_velocity(fp32 vx, fp32 vy)
 {
-    if (chassis_yaw_online(&Chassis_Control) != 0u)
+    if(chassis_yaw_online(&Chassis_Control) == 0u)
     {
-        Chassis_Control.yaw_error_ecd = chassis_yaw_error_ecd(&Chassis_Control);
-        Chassis_Control.yaw_relative_ecd = chassis_yaw_relative_ecd(&Chassis_Control);
-        chassis_velocity_to_body(&Chassis_Control, vx, vy);
+        chassis_stop();
+        return;
     }
-    else
-    {
-        Chassis_Control.yaw_error_ecd = 0.0f;
-        Chassis_Control.yaw_relative_ecd = 0.0f;
-        Chassis_Control.vx_set = vx;
-        Chassis_Control.vy_set = vy;
-    }
+    Chassis_Control.yaw_error_ecd = chassis_yaw_error_ecd(&Chassis_Control);
+    Chassis_Control.yaw_relative_ecd = chassis_yaw_relative_ecd(&Chassis_Control);
+    chassis_velocity_to_body(&Chassis_Control, vx, vy);
     chassis_update_rotation(&Chassis_Control);
 }
 

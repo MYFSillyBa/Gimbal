@@ -81,13 +81,16 @@ int main(void)
     CHECK(Allow_TurnAround(), "F requests the existing turnaround action");
     vt03_ctrl.rc.press_r=1; vt03_ctrl.rc.press_l=1; step();
     CHECK(Main_Control.Gimbal_mode == Gimbal_AI, "right mouse selects auto aim");
-    vt03_ctrl.rc.v=KEY_W; gimbal_motor[1].init_flag=1; key_vx=key_vy=0;
+    vt03_ctrl.rc.v=KEY_W; gimbal_motor[1].init_flag=0; gimbal_motor[1].DM_ecd=0;
+    calibrated=1; key_vx=key_vy=0;
     chassis_step(); float first_speed=chassis_sent.Chassis_Vy;
     chassis_step(); float second_speed=chassis_sent.Chassis_Vy;
     CHECK(first_speed==56 && second_speed==112, "keyboard acceleration retains stick units before body conversion");
     gimbal_motor[1].init_flag=0; gimbal_motor[1].DM_ecd=1;
-    Main_Control.Chassis_mode=Chassis_Follow; chassis_step();
+    calibrated=0; Main_Control.Chassis_mode=Chassis_Follow; chassis_step();
     CHECK(chassis_sent.Chassis_Vz==0, "uncalibrated yaw center cannot command chassis following");
+    CHECK(!chassis_sent.safe_mode && !chassis_sent.Chassis_Vx && !chassis_sent.Chassis_Vy,
+          "uncalibrated yaw center revokes gun-frame movement instead of changing its coordinate frame");
     vt03_ctrl.rc.init_flag=1; step();
     CHECK(Main_Control.Control_type == Security_Mode && Main_Control.Shoot_mode == Shoot_Stop,
           "remote loss immediately clears controls");
