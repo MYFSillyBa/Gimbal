@@ -72,6 +72,13 @@ int main(void)
           "keyboard mode requires release after switching");
     vt03_ctrl.rc.v=0; step(); vt03_ctrl.rc.v=KEY_Z; step();
     CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "Z toggles keyboard friction");
+    vt03_ctrl.rc.v=0; step();
+    vt03_ctrl.rc.v=KEY_Q|KEY_E; step();
+    CHECK(!BTB_Message.AI_Fire_Control && !Allow_TurnAround(), "Q/E are reserved for folding");
+    vt03_ctrl.rc.v=0; step(); vt03_ctrl.rc.v=KEY_R; step();
+    CHECK(BTB_Message.AI_Fire_Control, "R toggles automatic fire control");
+    vt03_ctrl.rc.v=0; step(); vt03_ctrl.rc.v=KEY_F; step();
+    CHECK(Allow_TurnAround(), "F requests the existing turnaround action");
     vt03_ctrl.rc.press_r=1; vt03_ctrl.rc.press_l=1; step();
     CHECK(Main_Control.Gimbal_mode == Gimbal_AI, "right mouse selects auto aim");
     vt03_ctrl.rc.v=KEY_W; gimbal_motor[1].init_flag=1; key_vx=key_vy=0;

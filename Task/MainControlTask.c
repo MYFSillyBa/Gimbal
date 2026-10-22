@@ -216,7 +216,7 @@ static void keyboard_update_buttons(void)
 {
     if (key_pressed(KEY_Z))
         control_state.friction ^= 1u;
-    if (key_pressed(KEY_Q))
+    if (key_pressed(KEY_R)) /*QE用于折叠，自动开火移到R*/
         control_state.auto_fire ^= 1u;
     if (key_pressed(KEY_C) && BTB_Message.v_power_flag != 0u)
         control_state.boost ^= 1u;
@@ -224,7 +224,7 @@ static void keyboard_update_buttons(void)
         BTB_Message.AImode = (char)PC_next_aim_mode((uint8_t)BTB_Message.AImode);
     if (key_pressed(KEY_G))
         Gimbal_RequestLeft90Toggle();
-    if (key_pressed(KEY_E) && Gimbal_turnaround_active == 0u)
+    if (key_pressed(KEY_F) && Gimbal_turnaround_active == 0u) /*掉头移到F*/
         remote_turnaround_request = 1u;
 }
 

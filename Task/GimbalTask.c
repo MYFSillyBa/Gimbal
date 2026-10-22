@@ -14,11 +14,19 @@ typedef enum
     up = 2     /*上升*/
 } Pitch_fold_t;  /*折叠云台状态*/
 
-fp32 pitch_fold_length = 0.0f;    /*折叠云台上下高度*/
+fp32 pitch_fold_length = 0.0f;    /*折叠云台上下高度改变系数*/
 Pitch_fold_t pitch_fold_flag = mid;
 
-fp32 fold_lower_limit = 0.0f;  /*折叠云台下限位*/
-fp32 fold_high_limit = 0.0f;   /*折叠云台上限位*/
+fp32 fold_lower_limit = 0.0f;  /*折叠最小位置，有符号刻度，1圈8192，需实测*/
+fp32 fold_high_limit = 0.0f;   /*折叠最大位置，与下限使用同一坐标，需实测*/
+fp32 fold_ecd_scale = 20.0f;   /*每单位长度系数对应的刻度，方向相反时改为负数*/
+fp32 fold_speed_limit = 1000.0f; /*目标位置每秒最多变化的刻度*/
+volatile fp32 PITCH_FOLD_MIT_PARAM[3] = {5.0f,0.5f,0.0f}; /*MIT的kp、kd、前馈力矩，初调参数*/
+
+static const fp32 fold_ecd_to_rad = 6.28318530718f/8192.0f;
+static fp32 fold_start_ecd,fold_target_ecd;
+static uint8_t fold_enable_sent,fold_last_flag;
+static uint16_t fold_rearm_ticks;
 
 fp32 pitch_prefold_limit[2] = {0.0f,0.0f};   /*pitch折叠前上、下限位*/
 fp32 pitch_afterfold_limit[2] = {0.0f,0.0f}; /*pitch折叠后上、下限位*/
@@ -35,20 +43,30 @@ static const fp32 TURN_DONE_DEG = 5.0f;
 static const fp32 yaw_max_speed_dps = 120.0f;
 static const fp32 pitch_max_speed_dps = 45.0f;
 static const fp32 pitch_max_ff_torque = 1.0f;
+#ifndef PITCH_MIT_MODE
+static const fp32 pitch_max_torque = 1.0f; /*Pitch力矩双环的实际输出限幅，Nm*/
+#endif
 static const fp32 control_period_s = 0.002f;
 static const fp32 imu_yaw_sign = 1.0f;
 static const fp32 yaw_output_sign = 1.0f;
 
-/* PID 数组依次为 Kp、Ki、Kd、输出限幅、积分限幅。Yaw 输出 Nm，Pitch 外环输出 rad 偏移。 */
+/*PID数组依次为Kp、Ki、Kd、输出限幅、积分限幅；MIT位置环输出rad偏移，力矩双环输出deg/s和Nm*/
 volatile fp32 YAW_ANGLE_PID[5] = {4.0f, 0, 0.1f, yaw_max_speed_dps, 0};
 volatile fp32 YAW_SPEED_PID[5] = {0.012f, 0.0001f, 0, ROBOT_YAW_MAX_TORQUE, 0.2f};
+volatile fp32 PITCH_ANGLE_PID[5] = {600.0f,0.2f,2.0f,6000.0f,1500.0f};
+volatile fp32 PITCH_SPEED_PID[5] = {-0.001f,-0.0001f,0.0f,16000.0f,0.0f};
 
 volatile fp32 YAW_AI_ANGLE_PID[5] = {4.0f, 0, 0.1f, yaw_max_speed_dps, 0};
 volatile fp32 YAW_AI_SPEED_PID[5] = {0.012f, 0.0001f, 0, ROBOT_YAW_MAX_TORQUE, 0.2f};
+volatile fp32 PITCH_AI_ANGLE_PID[5] = {   600.0f,  0.2f,   2.0f,  6000.0f,     1500.0f };
+volatile fp32 PITCH_AI_SPEED_PID[5] = {  -0.001f,  -0.0001f,  0.0f, 16000.0f,     0.0f };
 
 volatile fp32 PITCH_MIT_PARAM[3] = {20.0f, 0.5f, 0.0f};
 volatile fp32 PITCH_MIT_ANGLE_PID[5] = {0.006f, 0, 0, 0.03f, 0};
 volatile fp32 PITCH_MIT_AI_ANGLE_PID[5] = {0.006f, 0, 0, 0.03f, 0};
+
+volatile fp32 PITCH_FOLD_ANGLE_PID[5] = {0.0f,0.0f,0.0f,0.0f,0.0f};
+volatile fp32 PITCH_FOLD_SPEED_PID[5] = {0.0f,0.0f,0.0f,0.0f,0.0f};
 
 volatile uint8_t Gimbal_turnaround_active;
 volatile uint8_t Gimbal_reverse_flag;
@@ -82,15 +100,22 @@ static struct
 static const fp32 yaw_ff[6] = {0.1f, 1, yaw_max_speed_dps, 0, 1, 0};
 static const fp32 pitch_ff[6] = {0.1f, 1, pitch_max_speed_dps / RAD_TO_DEG, 0, 1, 0};
 
+static fp32 fp32_limit(fp32 value,fp32 min,fp32 max)  /*限制fp32最大最小值*/
+{
+    if(value<min) return min;
+    else if(value>max) return max;
+    return value;
+}
+
 /*检测Pitch折叠按键是否按下，并更新对应状态*/
 static void Is_pitchfoldKEY_pressed(void)
 {
   pitch_fold_flag = mid;
-  if((!MainControl_KeyCheck(KEY_Q)&&MainControl_KeyCheck(KEY_E)) || (MainControl_KeyCheck(KEY_Q)&&MainControl_KeyCheck(KEY_E))) //Q&E或E
+  if(MainControl_KeyCheck(KEY_E)) /*E优先，包括QE同时按下*/
   {
     pitch_fold_flag = down;
   }
-  else if(MainControl_KeyCheck(KEY_Q)&&!MainControl_KeyCheck(KEY_E))   //Q
+  else if(MainControl_KeyCheck(KEY_Q))
   {
     pitch_fold_flag = up;
   }
@@ -100,7 +125,7 @@ static void Is_pitchfoldKEY_pressed(void)
   }
 }
 
-/*计算Pitch折叠长度并更新*/
+/*计算Pitch折叠长度系数并更新*/
 void Pitch_Fold_cal(void)
 {
   Is_pitchfoldKEY_pressed();
@@ -118,6 +143,115 @@ void Pitch_Fold_cal(void)
     default:
     pitch_fold_length += 0.0f;
   }
+}
+
+/*检查折叠电机反馈、操作许可和位置参数是否有效*/
+static uint8_t fold_control_allowed(const motor_measure_t *motor)
+{
+    return (uint8_t)(Main_Control.Control_type == Control_Mode && MainControl_IsOnline() &&
+                     BTB_Message.init_flag == 0u && BTB_Message.HP_state != 0u &&
+                     motor->init_flag == 0u && motor->ERR < 8u &&
+                     isfinite(motor->DM_ecd) && isfinite(motor->DM_speed_rpm) &&
+                     isfinite(fold_lower_limit) && isfinite(fold_high_limit) &&
+                     fold_lower_limit < fold_high_limit &&
+                     fold_lower_limit*fold_ecd_to_rad >= P_MIN &&
+                     fold_high_limit*fold_ecd_to_rad <= P_MAX &&
+                     isfinite(fold_ecd_scale) && fabsf(fold_ecd_scale)>0.000001f &&
+                     isfinite(fold_speed_limit) && fold_speed_limit>0.0f &&
+                     isfinite(pitch_fold_length) &&
+                     isfinite(PITCH_FOLD_MIT_PARAM[0]) && PITCH_FOLD_MIT_PARAM[0]>0.0f &&
+                     PITCH_FOLD_MIT_PARAM[0]<=KP_MAX &&
+                     isfinite(PITCH_FOLD_MIT_PARAM[1]) && PITCH_FOLD_MIT_PARAM[1]>0.0f &&
+                     PITCH_FOLD_MIT_PARAM[1]<=KD_MAX && isfinite(PITCH_FOLD_MIT_PARAM[2]));
+}
+
+/*失能折叠电机，清除旧目标和按键状态*/
+static void fold_stop(void)
+{
+    CAN_cmd_dm_disable(&hfdcan3,CAN3_DM_FOLD_TX_ID);
+    fold_enable_sent = 0u;
+    fold_rearm_ticks = 0u;
+    fold_last_flag = mid;
+    fold_start_ecd = 0.0f;
+    fold_target_ecd = 0.0f;
+    pitch_fold_length = 0.0f;
+    pitch_fold_flag = mid;
+    Gimbal_Control.fold_motor_set = 0.0f;
+    Gimbal_Control.fold_active = 0u;
+}
+
+/*按QE更新折叠位置，限位和限速后通过CAN3发送MIT位置指令*/
+void Fold_control(void)
+{
+    const motor_measure_t *fold_motor = get_Gimbal_fold_motor_measure_point();
+    motor_measure_t motor;
+    if(fold_motor == NULL)
+    {
+        fold_stop();
+        return;
+    }
+    taskENTER_CRITICAL();
+    motor = *fold_motor;
+    taskEXIT_CRITICAL();
+    if(fold_control_allowed(&motor) == 0u)
+    {
+        fold_stop();
+        return;
+    }
+
+    fp32 ecd = motor.DM_ecd/fold_ecd_to_rad;
+    if(fold_enable_sent == 0u)
+    {
+        /*上电或恢复时已越界，禁止直接拉向限位*/
+        if(motor.DM_ecd < fold_lower_limit*fold_ecd_to_rad ||
+           motor.DM_ecd > fold_high_limit*fold_ecd_to_rad)
+        {
+            fold_stop();
+            return;
+        }
+        fold_start_ecd = ecd;
+        fold_target_ecd = fp32_limit(ecd,fold_lower_limit,fold_high_limit);
+        pitch_fold_length = (fold_target_ecd-fold_start_ecd)/fold_ecd_scale;
+        pitch_fold_flag = mid;
+        fold_last_flag = mid;
+        fold_rearm_ticks = 0u;
+        CAN_cmd_dm_enable(&hfdcan3,CAN3_DM_FOLD_TX_ID);
+        fold_enable_sent = 1u;
+    }
+
+    if(fold_rearm_ticks < REARM_TICKS)
+    {
+        if((fold_rearm_ticks%25u) == 0u)
+        {
+            CAN_cmd_dm_enable(&hfdcan3,CAN3_DM_FOLD_TX_ID);
+        }
+        fold_rearm_ticks++;
+    }
+    else
+    {
+        Pitch_Fold_cal();
+        if(pitch_fold_flag == mid && fold_last_flag != mid)
+        {
+            fold_target_ecd = fp32_limit(ecd,fold_lower_limit,fold_high_limit);
+        }
+        else
+        {
+            fp32 target = fold_start_ecd + pitch_fold_length*fold_ecd_scale;
+            target = fp32_limit(target,fold_lower_limit,fold_high_limit);
+            fp32 step = fold_speed_limit*control_period_s;
+            fold_target_ecd += fp32_limit(target-fold_target_ecd,-step,step);
+            fold_target_ecd = fp32_limit(fold_target_ecd,fold_lower_limit,fold_high_limit);
+        }
+        /*按已限幅的目标回写系数，避免到限位后仍持续累积*/
+        pitch_fold_length = (fold_target_ecd-fold_start_ecd)/fold_ecd_scale;
+        fold_last_flag = pitch_fold_flag;
+        Gimbal_Control.fold_active = 1u;
+    }
+
+    Gimbal_Control.fold_motor_set = fold_target_ecd*fold_ecd_to_rad;
+    CAN_cmd_dm_mit(&hfdcan3,CAN3_DM_FOLD_TX_ID,Gimbal_Control.fold_motor_set,0.0f,
+                   PITCH_FOLD_MIT_PARAM[0],PITCH_FOLD_MIT_PARAM[1],
+                   fp32_limit(PITCH_FOLD_MIT_PARAM[2],T_MIN,T_MAX));
 }
 
 /* 限制有限数值范围，非有限输入返回零。 */
@@ -165,7 +299,9 @@ static void clear_pid(void)
     PID_clear(&Gimbal_Control.yaw_ai_angle_pid);
     PID_clear(&Gimbal_Control.yaw_ai_speed_pid);
     PID_clear(&Gimbal_Control.pitch_angle_pid);
+    PID_clear(&Gimbal_Control.pitch_speed_pid);
     PID_clear(&Gimbal_Control.pitch_ai_angle_pid);
+    PID_clear(&Gimbal_Control.pitch_ai_speed_pid);
 }
 
 /* 检查机械标定的范围、方向和有限性。 */
@@ -291,12 +427,26 @@ void Gimbal_Init(void)
     memset(&Gimbal_Control, 0, sizeof(Gimbal_Control));
     Gimbal_Control.yaw_motor = get_Gimbal_yaw_motor_measure_point();
     Gimbal_Control.pitch_motor = get_Gimbal_pitch_motor_measure_point();
+    Gimbal_Control.fold_motor = get_Gimbal_fold_motor_measure_point();
+
+    pid_init_runtime(&Gimbal_Control.fold_angle_pid,PITCH_FOLD_ANGLE_PID);
+    pid_init_runtime(&Gimbal_Control.fold_speed_pid,PITCH_FOLD_SPEED_PID);
+
     pid_init_runtime(&Gimbal_Control.yaw_angle_pid, YAW_ANGLE_PID);
     pid_init_runtime(&Gimbal_Control.yaw_speed_pid, YAW_SPEED_PID);
+
     pid_init_runtime(&Gimbal_Control.yaw_ai_angle_pid, YAW_AI_ANGLE_PID);
     pid_init_runtime(&Gimbal_Control.yaw_ai_speed_pid, YAW_AI_SPEED_PID);
-    pid_init_runtime(&Gimbal_Control.pitch_angle_pid, PITCH_MIT_ANGLE_PID);
-    pid_init_runtime(&Gimbal_Control.pitch_ai_angle_pid, PITCH_MIT_AI_ANGLE_PID);
+
+#ifdef PITCH_MIT_MODE
+    pid_init_runtime(&Gimbal_Control.pitch_angle_pid,PITCH_MIT_ANGLE_PID);
+    pid_init_runtime(&Gimbal_Control.pitch_ai_angle_pid,PITCH_MIT_AI_ANGLE_PID);
+#else
+    pid_init_runtime(&Gimbal_Control.pitch_angle_pid,PITCH_ANGLE_PID);
+    pid_init_runtime(&Gimbal_Control.pitch_ai_angle_pid,PITCH_AI_ANGLE_PID);
+#endif
+    pid_init_runtime(&Gimbal_Control.pitch_speed_pid,PITCH_SPEED_PID);
+    pid_init_runtime(&Gimbal_Control.pitch_ai_speed_pid,PITCH_AI_SPEED_PID);
     enable_sent = 0u;
     previous_ai = 0u;
     service_divider = 0u;
@@ -306,6 +456,13 @@ void Gimbal_Init(void)
     Gimbal_reverse_flag = 0u;
     Gimbal_left_90_active = 0u;
     left90_request = 0u;
+    fold_enable_sent = 0u;
+    fold_rearm_ticks = 0u;
+    fold_start_ecd = 0.0f;
+    fold_target_ecd = 0.0f;
+    fold_last_flag = mid;
+    pitch_fold_flag = mid;
+    pitch_fold_length = 0.0f;
 }
 
 typedef struct
@@ -353,6 +510,7 @@ static uint8_t gimbal_output_allowed(const gimbal_frame_t *frame)
                      calibration_valid(&frame->calibration) && BTB_Message.init_flag == 0u &&
                      BTB_Message.HP_state != 0u && isfinite(frame->yaw_feedback) &&
                      isfinite(frame->pitch_feedback) && isfinite(frame->imu.INS_gyro[0]) &&
+                     isfinite(frame->imu.INS_gyro[1]) &&
                      isfinite(frame->yaw.DM_ecd) && isfinite(frame->pitch.DM_ecd));
 }
 
@@ -505,8 +663,15 @@ static void gimbal_update_pid_parameters(void)
     pid_parameters(&Gimbal_Control.yaw_speed_pid, YAW_SPEED_PID);
     pid_parameters(&Gimbal_Control.yaw_ai_angle_pid, YAW_AI_ANGLE_PID);
     pid_parameters(&Gimbal_Control.yaw_ai_speed_pid, YAW_AI_SPEED_PID);
-    pid_parameters(&Gimbal_Control.pitch_angle_pid, PITCH_MIT_ANGLE_PID);
-    pid_parameters(&Gimbal_Control.pitch_ai_angle_pid, PITCH_MIT_AI_ANGLE_PID);
+#ifdef PITCH_MIT_MODE
+    pid_parameters(&Gimbal_Control.pitch_angle_pid,PITCH_MIT_ANGLE_PID);
+    pid_parameters(&Gimbal_Control.pitch_ai_angle_pid,PITCH_MIT_AI_ANGLE_PID);
+#else
+    pid_parameters(&Gimbal_Control.pitch_angle_pid,PITCH_ANGLE_PID);
+    pid_parameters(&Gimbal_Control.pitch_ai_angle_pid,PITCH_AI_ANGLE_PID);
+#endif
+    pid_parameters(&Gimbal_Control.pitch_speed_pid,PITCH_SPEED_PID);
+    pid_parameters(&Gimbal_Control.pitch_ai_speed_pid,PITCH_AI_SPEED_PID);
 }
 
 /* 计算视觉速度和力矩前馈并转换到控制轴方向。 */
@@ -534,11 +699,12 @@ static void gimbal_calculate_yaw(const gimbal_frame_t *frame, const PC_Feedforwa
     Gimbal_Control.yaw_torque = torque;
 }
 
-/* 计算 Pitch MIT 位置及前馈，并限制机械边界外的输出。 */
+/*计算Pitch MIT位置或位置、速度双环力矩，并限制机械边界外的输出*/
 static void gimbal_calculate_pitch(gimbal_frame_t *frame, const PC_Feedforward_t *ff)
 {
     pid_type_def *pitch_angle =
         frame->ai ? &Gimbal_Control.pitch_ai_angle_pid : &Gimbal_Control.pitch_angle_pid;
+#ifdef PITCH_MIT_MODE
     fp32 offset_rad = PID_calc(pitch_angle, 0, Gimbal_Control.pitch_angle_error);
     offset_rad = limit(offset_rad, -0.03f, 0.03f);
     fp32 command_relative = limit(frame->mechanical_pitch + offset_rad * RAD_TO_DEG,
@@ -566,15 +732,50 @@ static void gimbal_calculate_pitch(gimbal_frame_t *frame, const PC_Feedforward_t
     frame->pitch_position = position;
     frame->pitch_velocity = velocity;
     frame->pitch_torque = pitch_ff_torque * frame->calibration.pitch_encoder_sign;
+#else
+    pid_type_def *pitch_speed =
+        frame->ai ? &Gimbal_Control.pitch_ai_speed_pid : &Gimbal_Control.pitch_speed_pid;
+    fp32 pitch_speed_set = PID_calc(pitch_angle,0,Gimbal_Control.pitch_angle_error) + ff->pitch_velocity*RAD_TO_DEG;
+    pitch_speed_set = limit(pitch_speed_set,-pitch_max_speed_dps,pitch_max_speed_dps);
+    if(frame->mechanical_pitch >= frame->calibration.pitch_max_deg-0.5f)
+    {
+        pitch_speed_set = fminf(pitch_speed_set,0.0f);
+    }
+    else if(frame->mechanical_pitch <= frame->calibration.pitch_min_deg+0.5f)
+    {
+        pitch_speed_set = fmaxf(pitch_speed_set,0.0f);
+    }
+
+    fp32 torque = PID_calc(pitch_speed,frame->imu.INS_gyro[1]*RAD_TO_DEG*frame->calibration.imu_pitch_sign,
+                           pitch_speed_set) + ff->pitch_torque;
+    torque = limit(torque,-pitch_max_torque,pitch_max_torque);
+    if(frame->mechanical_pitch >= frame->calibration.pitch_max_deg-0.5f)
+    {
+        torque = fminf(torque,0.0f);
+    }
+    else if(frame->mechanical_pitch <= frame->calibration.pitch_min_deg+0.5f)
+    {
+        torque = fmaxf(torque,0.0f);
+    }
+
+    Gimbal_Control.pitch_motor_set = frame->pitch.DM_ecd;
+    frame->pitch_position = frame->pitch.DM_ecd;
+    frame->pitch_velocity = pitch_speed_set/RAD_TO_DEG*frame->calibration.pitch_encoder_sign;
+    frame->pitch_torque = torque*frame->calibration.pitch_encoder_sign;
+#endif
 }
 
 /* 发送 Yaw 力矩和 Pitch MIT 指令。 */
 static void gimbal_send_motor_commands(const gimbal_frame_t *frame)
 {
     CAN_cmd_dm_mit_current(&hfdcan1, CAN1_DM_YAW_TX_ID, Gimbal_Control.yaw_torque);
+#ifdef PITCH_MIT_MODE
     CAN_cmd_dm_mit(&hfdcan3, CAN3_DM_PITCH_TX_ID, frame->pitch_position, frame->pitch_velocity,
                    limit(PITCH_MIT_PARAM[0], 0, 500), limit(PITCH_MIT_PARAM[1], 0.05f, 5),
                    frame->pitch_torque);
+#else
+    CAN_cmd_dm_mit_current(&hfdcan3,CAN3_DM_PITCH_TX_ID,frame->pitch_torque);
+#endif
 }
 
 /* 确认当前视觉帧可达且实际瞄准误差满足自动开火条件。 */
@@ -604,27 +805,27 @@ void GimbalTask(void *argument)
         gimbal_read_feedback(&frame);
         gimbal_service_telemetry();
         capture_calibration(&frame.yaw, &frame.pitch, &frame.imu);
+        Fold_control();
         if (gimbal_output_allowed(&frame) == 0u)
         {
             gimbal_stop(&frame);
-            return;
         }
-        if (gimbal_rearm(&frame) == 0u)
-            return;
-
-        Gimbal_Control.active = 1u;
-        gimbal_select_aim_mode(&frame);
-        gimbal_update_target(&frame);
-        if (gimbal_update_turn(&frame) != 0u)
+        else if(gimbal_rearm(&frame) != 0u)
         {
-            frame.ai = 0u;
+            Gimbal_Control.active = 1u;
+            gimbal_select_aim_mode(&frame);
+            gimbal_update_target(&frame);
+            if (gimbal_update_turn(&frame) != 0u)
+            {
+                frame.ai = 0u;
+            }
+            gimbal_limit_target(&frame);
+            gimbal_update_pid_parameters();
+            PC_Feedforward_t ff = gimbal_calculate_feedforward(&frame);
+            gimbal_calculate_yaw(&frame, &ff);
+            gimbal_calculate_pitch(&frame, &ff);
+            gimbal_send_motor_commands(&frame);
         }
-        gimbal_limit_target(&frame);
-        gimbal_update_pid_parameters();
-        PC_Feedforward_t ff = gimbal_calculate_feedforward(&frame);
-        gimbal_calculate_yaw(&frame, &ff);
-        gimbal_calculate_pitch(&frame, &ff);
-        gimbal_send_motor_commands(&frame);
         vTaskDelayUntil(&last_wake, period);
     }
 }

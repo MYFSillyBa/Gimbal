@@ -39,7 +39,7 @@ def main():
             function(ROOT / 'Core/Src/stm32h7xx_it.c', 'USART2_IRQHandler') +
             function(ROOT / 'Core/Src/stm32h7xx_it.c', 'DMA1_Stream6_IRQHandler'), encoding='utf-8')
         result = 0
-        for name in (args.case or ['imu', 'shooter', 'control', 'gimbal', 'can', 'uart']):
+        for name in (args.case or ['imu', 'shooter', 'control', 'gimbal', 'fold', 'can', 'uart']):
             source = ROOT / f'tests/test_{name}.c'
             exe = out / f'{name}.exe'
             command = [args.cc, '-std=c11', '-Wall', '-Wextra', '-Werror',
