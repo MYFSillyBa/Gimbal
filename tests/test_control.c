@@ -86,6 +86,27 @@ int main(void)
     chassis_step(); float first_speed=chassis_sent.Chassis_Vy;
     chassis_step(); float second_speed=chassis_sent.Chassis_Vy;
     CHECK(first_speed==56 && second_speed==112, "keyboard acceleration retains stick units before body conversion");
+    const uint16_t move_keys[4]={KEY_W,KEY_S,KEY_A,KEY_D};
+    const int16_t move_expected[4][2]={{0,56},{0,-56},{56,0},{-56,0}};
+    for(unsigned i=0;i<4;i++)
+    {
+        vt03_ctrl.rc.v=move_keys[i];key_vx=key_vy=0;
+        chassis_step();
+        CHECK(chassis_sent.Chassis_Vx==move_expected[i][0] && chassis_sent.Chassis_Vy==move_expected[i][1],
+              "W/S are +/-Y and A/D are +/-X with Y forward and X left");
+    }
+    vt03_ctrl.rc.v=KEY_W;key_vx=key_vy=0;gimbal_motor[1].DM_ecd=CHASSIS_PI*.5f;
+    chassis_step();
+    CHECK(chassis_sent.Chassis_Vx==-56 && chassis_sent.Chassis_Vy==0,
+          "W remains gun-forward after a positive quarter-turn of yaw");
+    vt03_ctrl.rc.s[0]=VT03_MODE_N;vt03_ctrl.rc.ch[3]=40;vt03_ctrl.rc.ch[2]=30;
+    gimbal_motor[1].DM_ecd=0;chassis_step();
+    CHECK(chassis_sent.Chassis_Vx==-280 && chassis_sent.Chassis_Vy==210,
+          "right and forward VT03 stick produce -X and +Y");
+    vt03_ctrl.rc.ch[3]=-40;vt03_ctrl.rc.ch[2]=-30;chassis_step();
+    CHECK(chassis_sent.Chassis_Vx==280 && chassis_sent.Chassis_Vy==-210,
+          "left and backward VT03 stick produce +X and -Y");
+    vt03_ctrl.rc.s[0]=VT03_MODE_S;
     gimbal_motor[1].init_flag=0; gimbal_motor[1].DM_ecd=1;
     calibrated=0; Main_Control.Chassis_mode=Chassis_Follow; chassis_step();
     CHECK(chassis_sent.Chassis_Vz==0, "uncalibrated yaw center cannot command chassis following");

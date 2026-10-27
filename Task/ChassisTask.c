@@ -200,13 +200,13 @@ static void chassis_stop(void)
     BTB_Message.safe_mode = false;
 }
 
-/* 从键鼠或遥控摇杆计算底盘平移指令。 */
+/*按枪口前方为+Y、左侧为+X，计算键鼠或遥控摇杆的平移指令*/
 static void chassis_read_translation(fp32 *vx, fp32 *vy)
 {
     if (MainControl_IsKMOnline() != 0u)
     {
         key_vy = keyboard_axis(MainControl_KeyCheck(KEY_W), MainControl_KeyCheck(KEY_S), key_vy);
-        key_vx = keyboard_axis(MainControl_KeyCheck(KEY_D), MainControl_KeyCheck(KEY_A), key_vx);
+        key_vx = keyboard_axis(MainControl_KeyCheck(KEY_A), MainControl_KeyCheck(KEY_D), key_vx);
         *vy = key_vy * CHASSIS_STICK_TO_SPEED;
         *vx = key_vx * CHASSIS_STICK_TO_SPEED;
     }
@@ -215,7 +215,7 @@ static void chassis_read_translation(fp32 *vx, fp32 *vy)
         MainControl_StickInput_t input = MainControl_GetStickInput();
         key_vx = 0.0f;
         key_vy = 0.0f;
-        *vx = (fp32)input.chassis_x * CHASSIS_STICK_TO_SPEED;
+        *vx = -(fp32)input.chassis_x * CHASSIS_STICK_TO_SPEED;
         *vy = (fp32)input.chassis_y * CHASSIS_STICK_TO_SPEED;
     }
 }

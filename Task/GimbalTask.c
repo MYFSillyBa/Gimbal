@@ -76,7 +76,7 @@ volatile uint8_t Gimbal_calibration_result;
 /* 新车未标定；采点成功后把实测值填回这里，最后将 ready 改为 1。 */
 volatile Gimbal_Calibration_t Gimbal_Calibration = {
     .ready = 0u,
-    .yaw_forward_rad = 0.89411974f, /* 旧车中位，仅供采点前查看。 */
+    .yaw_forward_rad = 0.89411974f, /*枪口朝底盘+Y时的反馈角度，旧值待上车标定*/
     .pitch_level_rad = 0.0f,
     .pitch_min_deg = -10.0f,
     .pitch_max_deg = 10.0f,
