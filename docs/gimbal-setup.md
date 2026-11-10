@@ -19,11 +19,11 @@ VT03 使用 USART2，HI83 使用 UART4，视觉使用 UART8。DBUS 驱动保留�
 
 ## 首次标定
 
-集中参数位于 APP/robot_config.h。由于新车没有实测值，ROBOT_GIMBAL_CALIBRATED 默认是 0；两台云台电机保持失能，底盘不会使用旧中位做云台跟随旋转。
+标定参数集中在 `Task/GimbalTask.c` 的 `Gimbal_Calibration`。实测值填入前，`ready` 保持为 0，Yaw、Pitch 和云台发出的底盘运动许可等待标定。
 
 在遥控器 C 档下使用调试器 Watch 完成手动采点。移动云台到指定位置，写一次 Gimbal_calibration_command；等其自动回到 0，并确认 Gimbal_calibration_result 为 1，再进行下一步。
 
-1. 把枪口摆到水平、Yaw 朝底盘正前方，写命令 1，记录水平与朝前位置。
+1. 把枪口摆到水平并对准俯视图左上全向轮（驱动 ID 1），写命令 1，记录水平位置和新车头方向的 Yaw 编码器读数。
 2. 手动摆到允许的最低位置，写命令 2。
 3. 手动摆到允许的最高位置，写命令 3。
 4. 写命令 4，检查 Gimbal_Calibration.ready 为 1。俯仰方向从上下端点推算，软限位各向内留 1°。
@@ -32,7 +32,7 @@ VT03 使用 USART2，HI83 使用 UART4，视觉使用 UART8。DBUS 驱动保留�
 
 需要观察的反馈：gimbal_motor[0] 为 Pitch，gimbal_motor[1] 为 Yaw，gimbal_motor[2] 为折叠电机；DM_ecd 单位 rad，DM_speed_rpm 虽沿用旧名字，实际单位是协议的 rad/s。mpu_data.INS_angle 为 yaw/pitch/roll、单位 deg，INS_gyro 为 rad/s。默认 HI83 gyro 轴对应 Z/Y/X，可在 app_IMU.c 修改。
 
-标定值暂存在 RAM，复位后不会保留。确认采点正确后，将 Gimbal_Calibration 中的 yaw_forward_rad、pitch_level_rad、pitch_min_deg、pitch_max_deg、pitch_encoder_sign、imu_pitch_sign、imu_pitch_zero_deg 对应填入 robot_config.h，最后将 ROBOT_GIMBAL_CALIBRATED 设为 1 并重新编译。底盘跟随直接使用同一份 yaw_forward_rad。
+标定值暂存在 RAM，复位后会恢复源码中的初值。确认采点正确后，将各实测值填入 `Task/GimbalTask.c` 的 `Gimbal_Calibration`，再将 `ready` 设为 1 并重新编译。底盘跟随中位和枪口速度坐标转换共用 `yaw_forward_rad`。
 
 ## 操作映射
 

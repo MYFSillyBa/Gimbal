@@ -76,7 +76,7 @@ volatile uint8_t Gimbal_calibration_result;
 /* 新车未标定；采点成功后把实测值填回这里，最后将 ready 改为 1。 */
 volatile Gimbal_Calibration_t Gimbal_Calibration = {
     .ready = 0u,
-    .yaw_forward_rad = 0.89411974f, /*枪口朝底盘+Y时的反馈角度，旧值待上车标定*/
+    .yaw_forward_rad = 0.0f, /*枪口朝左上全向轮（驱动ID1）时的Yaw反馈，待上车实测*/
     .pitch_level_rad = 0.0f,
     .pitch_min_deg = -10.0f,
     .pitch_max_deg = 10.0f,
@@ -342,6 +342,7 @@ static void capture_calibration(const motor_measure_t *yaw, const motor_measure_
     }
     if (command == 1u)
     {
+        /*采点时将枪口摆平，Yaw对准全向轮1方向。*/
         Gimbal_Calibration.ready = 0u;
         Gimbal_Calibration.yaw_forward_rad = yaw->DM_ecd;
         calibration_capture.level = pitch->DM_ecd;

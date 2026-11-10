@@ -111,7 +111,7 @@ static fp32 chassis_yaw_error_ecd(const Chassis_Control_t *ctrl)
     return yaw_error_rad * CHASSIS_YAW_RAD_TO_ECD;
 }
 
-/* 将 Yaw 相对车头的角度换算为等效编码器值。 */
+/* 将 Yaw 相对车头（全向轮1方向）的角度换算为等效编码器值。 */
 static fp32 chassis_yaw_relative_ecd(const Chassis_Control_t *ctrl)
 {
     fp32 yaw_error_rad = wrap_pi(ctrl->yaw_motor->DM_ecd - Gimbal_GetYawForwardRad());
