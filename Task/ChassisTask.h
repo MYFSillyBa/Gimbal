@@ -6,31 +6,23 @@
 #include "app_PID.h"
 #include "struct_typedef.h"
 
-static const fp32 CHASSIS_STICK_TO_SPEED = 7.0f;
-static const fp32 CHASSIS_PI = 3.1415926535897932f;
-static const fp32 CHASSIS_GYRO_VZ = 7000.0f;
-static const fp32 CHASSIS_GYRO_VZ_AMPLITUDE = 500.0f;
-static const fp32 CHASSIS_GYRO_PHASE_STEP = 0.0251327412f;
-
-static const fp32 CHASSIS_KEY_STEP = 8.0f;
-static const fp32 CHASSIS_KEY_MAX = 1142.0f;
-static const fp32 CHASSIS_KEY_DECAY = 32.0f;
-static const fp32 CHASSIS_YAW_RAD_TO_ECD = (HALF_ECD_RANGE / CHASSIS_PI);
-
 typedef struct
 {
-    motor_measure_t *yaw_motor;
-    pid_type_def follow_pid;
-    fp32 vx_set;
-    fp32 vy_set;
-    fp32 vz_set;
-    fp32 yaw_error_ecd;
-    fp32 yaw_relative_ecd;
+    motor_measure_t *yaw_motor; /* Yaw 电机反馈，任务初始化时绑定。 */
+    pid_type_def follow_pid; /* 由云台相对中位偏差计算底盘旋转指令的 PID。 */
+    fp32 vx_set; /* 底盘坐标系 X 轴平移指令，左侧为正，单位沿用板间协议。 */
+    fp32 vy_set; /* 底盘坐标系 Y 轴平移指令，车头前方为正，单位沿用板间协议。 */
+    fp32 vz_set; /* 底盘旋转指令，单位沿用板间协议。 */
+    fp32 yaw_error_ecd; /* Yaw 相对当前跟随中位的偏差，单位为等效编码器计数。 */
+    fp32 yaw_relative_ecd; /* Yaw 相对车头前向的角度，单位为等效编码器计数。 */
 } Chassis_Control_t;
 
-extern Chassis_Control_t Chassis_Control;
+extern Chassis_Control_t Chassis_Control; /* 底盘任务的共享反馈和运动指令。 */
 
-/* 每 4 ms 调度一次底盘控制。 */
+/* 每 4 ms 调度一次底盘控制。
+ * 参数说明：
+ * argument：RTOS 保留任务参数，本任务未使用。
+ */
 void Chassis_Task(void *argument);
 
 #endif /* __CHASSISTASK_H__ */
