@@ -51,8 +51,9 @@ static const fp32 TURN_DONE_DEG = 5.0f; /*转向动作完成的允许误差，�
 /* 控制周期和初始输出限制；新车 PID 仍需实测整定。 */
 static const fp32 yaw_max_speed_dps = 120.0f; /*Yaw目标角速度上限，度/s*/
 static const fp32 pitch_max_speed_dps = 45.0f; /*Pitch目标角速度上限，度/s*/
+#ifdef PITCH_MIT_MODE
 static const fp32 pitch_max_ff_torque = 1.0f; /*Pitch视觉前馈力矩上限，Nm*/
-#ifndef PITCH_MIT_MODE
+#else
 static const fp32 pitch_max_torque = 1.0f; /*Pitch力矩双环的实际输出限幅，Nm*/
 #endif
 static const fp32 control_period_s = 0.002f; /*单次云台控制间隔，s*/
@@ -136,6 +137,8 @@ typedef struct
 /********************************函数声明********************************/
 static void fold_key_read(void);
 static uint8_t fold_can_run(const motor_measure_t *motor);
+static uint8_t fold_start(fp32 ecd,fp32 angle);
+static void fold_move(fp32 ecd);
 static void fold_stop(void);
 static void fold_reset(void);
 static fp32 limit(fp32 value, fp32 minimum, fp32 maximum);
@@ -165,7 +168,7 @@ static void gimbal_send(const Gimbal_Data_t *frame);
 static fp32 pitch_limit(fp32 value,const Gimbal_Data_t *frame);
 
 /********************************任务入口********************************/
-/*每2ms调度一次云台控制参数：argument为任务创建参数，当前未使用。*/
+/*每2ms调度一次云台控制*/
 void GimbalTask(void *argument)
 {
     const TickType_t period = pdMS_TO_TICKS(2UL); /*任务控制周期，FreeRTOS节拍*/
@@ -193,6 +196,8 @@ void Gimbal_Step(void)
     }
     else if(gimbal_rearm(&frame) != 0u)
     {
+        PC_Feedforward_t ff; /*换算到控制坐标系的视觉速度与力矩前馈*/
+
         Gimbal_Control.active = 1u;
         gimbal_aim_mode(&frame);
         gimbal_target_cal(&frame);
@@ -202,7 +207,7 @@ void Gimbal_Step(void)
         }
         gimbal_target_limit(&frame);
         gimbal_pid_update();
-        PC_Feedforward_t ff = gimbal_feedforward(&frame); /*换算到控制坐标系的视觉速度与力矩前馈*/
+        ff = gimbal_feedforward(&frame);
         yaw_pid_cal(&frame, &ff);
         pitch_pid_cal(&frame, &ff);
         gimbal_send(&frame);
@@ -250,6 +255,8 @@ void Gimbal_Init(void)
 /*按QE更新折叠位置，限位和限速后通过CAN3发送MIT位置指令*/
 void Fold_control(void)
 {
+    fp32 ecd; /*当前折叠电机位置，按每圈8192换算的有符号刻度*/
+
     const motor_measure_t *fold_motor = get_Gimbal_fold_motor_measure_point(); /*固定折叠电机反馈对象的地址*/
     motor_measure_t motor; /*在临界区内复制的折叠电机反馈快照*/
     taskENTER_CRITICAL();
@@ -261,24 +268,14 @@ void Fold_control(void)
         return;
     }
 
-    fp32 ecd = motor.DM_ecd/fold_ecd_to_rad; /*当前折叠电机位置，按每圈8192换算的有符号刻度*/
+    ecd = motor.DM_ecd/fold_ecd_to_rad;
     if(fold_enable_sent == 0u)
     {
-        /*上电或恢复时已越界，禁止直接拉向限位*/
-        if(motor.DM_ecd < fold_lower_limit*fold_ecd_to_rad ||
-           motor.DM_ecd > fold_high_limit*fold_ecd_to_rad)
+        if(fold_start(ecd,motor.DM_ecd) == 0u)
         {
             fold_stop();
             return;
         }
-        fold_start_ecd = ecd;
-        fold_target_ecd = limit(ecd,fold_lower_limit,fold_high_limit);
-        pitch_fold_length = (fold_target_ecd-fold_start_ecd)/fold_ecd_scale;
-        pitch_fold_flag = mid;
-        fold_last_flag = mid;
-        fold_rearm_ticks = 0u;
-        CAN_cmd_dm_enable(&hfdcan3,CAN3_DM_FOLD_TX_ID);
-        fold_enable_sent = 1u;
     }
 
     if(fold_rearm_ticks < REARM_TICKS)
@@ -291,23 +288,7 @@ void Fold_control(void)
     }
     else
     {
-        Pitch_Fold_cal();
-        if(pitch_fold_flag == mid && fold_last_flag != mid)
-        {
-            fold_target_ecd = limit(ecd,fold_lower_limit,fold_high_limit);
-        }
-        else
-        {
-            fp32 target = fold_start_ecd + pitch_fold_length*fold_ecd_scale; /*由折叠长度系数计算的目标刻度*/
-            target = limit(target,fold_lower_limit,fold_high_limit);
-            fp32 step = fold_speed_limit*control_period_s; /*本周期允许推进的折叠刻度或转向角度*/
-            fold_target_ecd += limit(target-fold_target_ecd,-step,step);
-            fold_target_ecd = limit(fold_target_ecd,fold_lower_limit,fold_high_limit);
-        }
-        /*按已限幅的目标回写系数，避免到限位后仍持续累积*/
-        pitch_fold_length = (fold_target_ecd-fold_start_ecd)/fold_ecd_scale;
-        fold_last_flag = pitch_fold_flag;
-        Gimbal_Control.fold_active = 1u;
+        fold_move(ecd);
     }
 
     Gimbal_Control.fold_motor_set = fold_target_ecd*fold_ecd_to_rad;
@@ -387,24 +368,66 @@ static void fold_key_read(void)
     }
 }
 
-/*检查折叠电机反馈、操作许可和位置参数是否有效参数：motor为本周期折叠反馈快照。*/
+/*检查折叠电机反馈、操作许可和位置参数是否有效*/
 static uint8_t fold_can_run(const motor_measure_t *motor)
 {
     return (uint8_t)(Main_Control.Control_type == Control_Mode && MainControl_IsOnline() &&
                      BTB_Message.init_flag == 0u && BTB_Message.HP_state != 0u &&
                      motor->init_flag == 0u && motor->ERR < 8u &&
                      isfinite(motor->DM_ecd) && isfinite(motor->DM_speed_rpm) &&
-                     isfinite(fold_lower_limit) && isfinite(fold_high_limit) &&
                      fold_lower_limit < fold_high_limit &&
                      fold_lower_limit*fold_ecd_to_rad >= P_MIN &&
                      fold_high_limit*fold_ecd_to_rad <= P_MAX &&
                      isfinite(fold_ecd_scale) && fabsf(fold_ecd_scale)>0.000001f &&
                      isfinite(fold_speed_limit) && fold_speed_limit>0.0f &&
                      isfinite(pitch_fold_length) &&
-                     isfinite(PITCH_FOLD_MIT_PARAM[0]) && PITCH_FOLD_MIT_PARAM[0]>0.0f &&
+                     PITCH_FOLD_MIT_PARAM[0]>0.0f &&
                      PITCH_FOLD_MIT_PARAM[0]<=KP_MAX &&
-                     isfinite(PITCH_FOLD_MIT_PARAM[1]) && PITCH_FOLD_MIT_PARAM[1]>0.0f &&
+                     PITCH_FOLD_MIT_PARAM[1]>0.0f &&
                      PITCH_FOLD_MIT_PARAM[1]<=KD_MAX && isfinite(PITCH_FOLD_MIT_PARAM[2]));
+}
+
+/*确认当前位置未越界，记录折叠起点并发送首次使能*/
+static uint8_t fold_start(fp32 ecd,fp32 angle)
+{
+    if(angle < fold_lower_limit*fold_ecd_to_rad ||
+       angle > fold_high_limit*fold_ecd_to_rad)
+    {
+        return 0u;
+    }
+    fold_start_ecd = ecd;
+    fold_target_ecd = limit(ecd,fold_lower_limit,fold_high_limit);
+    pitch_fold_length = (fold_target_ecd-fold_start_ecd)/fold_ecd_scale;
+    pitch_fold_flag = mid;
+    fold_last_flag = mid;
+    fold_rearm_ticks = 0u;
+    CAN_cmd_dm_enable(&hfdcan3,CAN3_DM_FOLD_TX_ID);
+    fold_enable_sent = 1u;
+    return 1u;
+}
+
+/*按QE推进折叠目标，松键时保持反馈位置，到限位后停止累积*/
+static void fold_move(fp32 ecd)
+{
+    Pitch_Fold_cal();
+    if(pitch_fold_flag == mid && fold_last_flag != mid)
+    {
+        fold_target_ecd = limit(ecd,fold_lower_limit,fold_high_limit);
+    }
+    else
+    {
+        fp32 target; /*由折叠长度系数计算的目标刻度*/
+        fp32 step; /*本周期允许推进的最大刻度*/
+
+        target = fold_start_ecd + pitch_fold_length*fold_ecd_scale;
+        target = limit(target,fold_lower_limit,fold_high_limit);
+        step = fold_speed_limit*control_period_s;
+        fold_target_ecd += limit(target-fold_target_ecd,-step,step);
+        fold_target_ecd = limit(fold_target_ecd,fold_lower_limit,fold_high_limit);
+    }
+    pitch_fold_length = (fold_target_ecd-fold_start_ecd)/fold_ecd_scale;
+    fold_last_flag = pitch_fold_flag;
+    Gimbal_Control.fold_active = 1u;
 }
 
 /*失能折叠电机，清除旧目标和按键状态*/
@@ -428,7 +451,7 @@ static void fold_reset(void)
     Gimbal_Control.fold_active = 0u;
 }
 
-/* 限制有限数值范围，非有限输入返回零。 参数：value为待限幅数值，minimum和maximum为下限、上限。*/
+/*限制有限数值范围，非有限输入返回零。*/
 static fp32 limit(fp32 value, fp32 minimum, fp32 maximum)
 {
     if(!isfinite(value))
@@ -436,19 +459,19 @@ static fp32 limit(fp32 value, fp32 minimum, fp32 maximum)
     return fminf(fmaxf(value, minimum), maximum);
 }
 
-/* 把角度误差归一化到正负 180 度。 参数：value为待归一化角度，度。*/
+/*把角度误差归一化到正负 180 度。*/
 static fp32 angle_wrap(fp32 value)
 {
     return remainderf(value, 360.0f);
 }
 
-/* 把弧度误差归一化到正负 π。 参数：value为待归一化角度，rad。*/
+/*把弧度误差归一化到正负 π。*/
 static fp32 rad_wrap(fp32 value)
 {
     return remainderf(value, 6.283185307f);
 }
 
-/* 把调试参数同步到正在运行的 PID。 参数：pid为运行中的控制器，values依次为Kp、Ki、Kd、输出限幅、积分限幅。*/
+/*把调试参数同步到正在运行的 PID。*/
 static void pid_update(pid_type_def *pid, const volatile fp32 values[5])
 {
     pid->Kp = values[0];
@@ -458,7 +481,7 @@ static void pid_update(pid_type_def *pid, const volatile fp32 values[5])
     pid->max_iout = fabsf(values[4]);
 }
 
-/* 根据可调参数初始化一个 PID。 参数：pid为待初始化控制器，values依次为Kp、Ki、Kd、输出限幅、积分限幅。*/
+/*根据可调参数初始化一个 PID。*/
 static void pid_init(pid_type_def *pid, const volatile fp32 values[5])
 {
     fp32 gain[3] = {values[0], values[1], values[2]}; /*初始化PID使用的Kp、Ki、Kd副本*/
@@ -478,17 +501,16 @@ static void gimbal_pid_clear(void)
     PID_clear(&Gimbal_Control.pitch_ai_speed_pid);
 }
 
-/* 检查机械标定的范围、方向和有限性。 参数：calibration为待检查的机械标定数据。*/
+/*检查机械标定的范围、方向和有限性。*/
 static uint8_t calibration_check(const Gimbal_Calibration_t *calibration)
 {
     return (uint8_t)(calibration->ready != 0u && isfinite(calibration->yaw_forward_rad) && isfinite(calibration->pitch_level_rad) &&
-                     isfinite(calibration->imu_pitch_zero_deg) && isfinite(calibration->pitch_min_deg) &&
-                     isfinite(calibration->pitch_max_deg) && calibration->pitch_min_deg < 0 && calibration->pitch_max_deg > 0 &&
+                     isfinite(calibration->imu_pitch_zero_deg) && calibration->pitch_min_deg < 0 && calibration->pitch_max_deg > 0 &&
                      calibration->pitch_min_deg > -170 && calibration->pitch_max_deg < 170 &&
                      fabsf(calibration->pitch_encoder_sign) == 1.0f && fabsf(calibration->imu_pitch_sign) == 1.0f);
 }
 
-/* 仅在安全模式处理水平位、限位采点及标定应用命令。 参数：yaw、pitch为两轴电机快照，imu为IMU快照。*/
+/*仅在安全模式处理水平位、限位采点及标定应用命令。*/
 static void gimbal_calibrate(const motor_measure_t *yaw, const motor_measure_t *pitch,
                                 const IMU_Data_t *imu)
 {
@@ -540,11 +562,16 @@ static void gimbal_calibrate(const motor_measure_t *yaw, const motor_measure_t *
     }
     else if(command == 4u && calibration_capture.mask == 7u)
     {
-        fp32 low = rad_wrap(calibration_capture.lower - calibration_capture.level) * RAD_TO_DEG; /*下限采点相对水平位的原始角度，度*/
-        fp32 high = rad_wrap(calibration_capture.upper - calibration_capture.level) * RAD_TO_DEG; /*上限采点相对水平位的原始角度，度*/
-        fp32 sign = high > low ? 1.0f : -1.0f; /*按上下限采点确定的电机编码器正向系数*/
-        /*准备应用的水平位、限位和方向标定*/
-        Gimbal_Calibration_t calibration = {1u,
+        fp32 low; /*下限采点相对水平位的原始角度，度*/
+        fp32 high; /*上限采点相对水平位的原始角度，度*/
+        fp32 sign; /*按上下限采点确定的电机编码器正向系数*/
+        Gimbal_Calibration_t calibration; /*准备应用的水平位、限位和方向标定*/
+
+        low = rad_wrap(calibration_capture.lower - calibration_capture.level) * RAD_TO_DEG;
+        high = rad_wrap(calibration_capture.upper - calibration_capture.level) * RAD_TO_DEG;
+        sign = high > low ? 1.0f : -1.0f;
+
+        calibration = (Gimbal_Calibration_t){1u,
                                   Gimbal_Calibration.yaw_forward_rad,
                                   calibration_capture.level,
                                   low * sign + 1.0f,
@@ -567,7 +594,7 @@ static void gimbal_calibrate(const motor_measure_t *yaw, const motor_measure_t *
     }
 }
 
-/* 将云台目标同步到当前姿态，并清空 PID 历史。 参数：yaw和pitch为当前IMU姿态，单位度。*/
+/*将云台目标同步到当前姿态，并清空 PID 历史。*/
 static void gimbal_target_reset(fp32 yaw, fp32 pitch)
 {
     Gimbal_Control.yaw_set = yaw;
@@ -575,7 +602,7 @@ static void gimbal_target_reset(fp32 yaw, fp32 pitch)
     gimbal_pid_clear();
 }
 
-/* 读取同一时刻的电机、IMU、视觉及标定快照并换算反馈。 参数：frame接收本周期电机、IMU、视觉和标定快照。*/
+/*读取同一时刻的电机、IMU、视觉及标定快照并换算反馈。*/
 static void gimbal_read(Gimbal_Data_t *frame)
 {
     taskENTER_CRITICAL();
@@ -600,7 +627,7 @@ static void gimbal_send_pose(void)
     }
 }
 
-/* 检查遥控、反馈、标定、故障和血量是否允许云台输出。 参数：frame为本周期反馈与标定快照。*/
+/*检查遥控、反馈、标定、故障和血量是否允许云台输出。*/
 static uint8_t gimbal_can_run(const Gimbal_Data_t *frame)
 {
     return (uint8_t)(Main_Control.Control_type == Control_Mode && MainControl_IsOnline() &&
@@ -613,7 +640,7 @@ static uint8_t gimbal_can_run(const Gimbal_Data_t *frame)
                      isfinite(frame->yaw.DM_ecd) && isfinite(frame->pitch.DM_ecd));
 }
 
-/* 失能两轴并清除自动动作，目标跟随当前姿态。 参数：frame提供停车时同步目标所需的当前姿态。*/
+/*失能两轴并清除自动动作，目标跟随当前姿态。*/
 static void gimbal_stop(const Gimbal_Data_t *frame)
 {
     CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_YAW_TX_ID);
@@ -634,7 +661,7 @@ static void gimbal_stop(const Gimbal_Data_t *frame)
                 isfinite(frame->pitch_feedback) ? frame->pitch_feedback : 0);
 }
 
-/* 重发使能并保持零力矩 200 ms，返回是否已完成等待。 参数：frame提供恢复使能时的当前姿态。*/
+/*重发使能并保持零力矩 200 ms，返回是否已完成等待。*/
 static uint8_t gimbal_rearm(const Gimbal_Data_t *frame)
 {
     if(enable_sent == 0u)
@@ -662,7 +689,7 @@ static uint8_t gimbal_rearm(const Gimbal_Data_t *frame)
     return 1u;
 }
 
-/* 选择有效的自瞄目标，切换控制模式时同步目标。 参数：frame保存视觉目标和本周期自瞄选择结果。*/
+/*选择有效的自瞄目标，切换控制模式时同步目标。*/
 static void gimbal_aim_mode(Gimbal_Data_t *frame)
 {
     frame->ai = (uint8_t)(Main_Control.Gimbal_mode == Gimbal_AI && frame->vision.init_flag == 0u &&
@@ -674,7 +701,7 @@ static void gimbal_aim_mode(Gimbal_Data_t *frame)
     previous_ai = frame->ai;
 }
 
-/* 从视觉、鼠标或摇杆更新云台目标角度。 参数：frame提供姿态和视觉目标，手动输入由主控读取。*/
+/*从视觉、鼠标或摇杆更新云台目标角度。*/
 static void gimbal_target_cal(const Gimbal_Data_t *frame)
 {
     if(frame->ai && Gimbal_turnaround_active == 0u)
@@ -686,7 +713,9 @@ static void gimbal_target_cal(const Gimbal_Data_t *frame)
     }
     else if(Gimbal_turnaround_active == 0u)
     {
-        const RC_ctrl_t *rc = MainControl_GetNowInput(); /*当前键鼠输入中的鼠标增量*/
+        const RC_ctrl_t *rc; /*当前键鼠输入中的鼠标增量*/
+
+        rc = MainControl_GetNowInput();
         if(MainControl_IsKMOnline())
         {
             Gimbal_Control.yaw_set -= (fp32)rc->x * 0.0025f;
@@ -694,14 +723,16 @@ static void gimbal_target_cal(const Gimbal_Data_t *frame)
         }
         else
         {
-            MainControl_StickInput_t sticks = MainControl_GetStickInput(); /*映射后的遥控器Yaw和Pitch摇杆输入*/
+            MainControl_StickInput_t sticks; /*映射后的遥控器Yaw和Pitch摇杆输入*/
+
+            sticks = MainControl_GetStickInput();
             Gimbal_Control.yaw_set -= (fp32)sticks.yaw * 0.0006f;
             Gimbal_Control.pitch_set -= (fp32)sticks.pitch * 0.0001f;
         }
     }
 }
 
-/* 推进掉头或左转动作，返回本周期是否由转向动作接管。 参数：frame提供转向动作完成判断所需的实际姿态。*/
+/*推进掉头或左转动作，返回本周期是否由转向动作接管。*/
 static uint8_t gimbal_turn_cal(const Gimbal_Data_t *frame)
 {
     if(Allow_TurnAround())
@@ -721,8 +752,9 @@ static uint8_t gimbal_turn_cal(const Gimbal_Data_t *frame)
     }
     if(Gimbal_turnaround_active != 0u)
     {
-        /*本周期允许推进的折叠刻度或转向角度*/
-        fp32 step = limit(turn_remaining, -yaw_max_speed_dps * control_period_s,
+        fp32 step; /*本周期允许推进的折叠刻度或转向角度*/
+
+        step = limit(turn_remaining, -yaw_max_speed_dps * control_period_s,
                           yaw_max_speed_dps * control_period_s);
         Gimbal_Control.yaw_set += step;
         turn_remaining -= step;
@@ -735,14 +767,16 @@ static uint8_t gimbal_turn_cal(const Gimbal_Data_t *frame)
     return 0u;
 }
 
-/* 检查原始自瞄目标可达性，并按机械范围限制控制目标。 参数：frame保存机械角度、标定和限幅后的待发送数据。*/
+/*检查原始自瞄目标可达性，并按机械范围限制控制目标。*/
 static void gimbal_target_limit(Gimbal_Data_t *frame)
 {
+    fp32 relative_target; /*Pitch目标相对机械水平位的角度，度*/
+
     frame->mechanical_pitch = rad_wrap(frame->pitch.DM_ecd - frame->calibration.pitch_level_rad) *
                               RAD_TO_DEG * frame->calibration.pitch_encoder_sign;
     Gimbal_Control.aim_yaw_error = angle_wrap(Gimbal_Control.yaw_set - frame->yaw_feedback);
     Gimbal_Control.aim_pitch_error = Gimbal_Control.pitch_set - frame->pitch_feedback;
-    fp32 relative_target = frame->mechanical_pitch + Gimbal_Control.pitch_set - frame->pitch_feedback; /*Pitch目标相对机械水平位的角度，度*/
+    relative_target = frame->mechanical_pitch + Gimbal_Control.pitch_set - frame->pitch_feedback;
     Gimbal_Control.aim_target_reachable =
         (uint8_t)(frame->ai && relative_target >= frame->calibration.pitch_min_deg &&
                   relative_target <= frame->calibration.pitch_max_deg);
@@ -774,7 +808,7 @@ static void gimbal_pid_update(void)
     pid_update(&Gimbal_Control.pitch_ai_speed_pid,PITCH_AI_SPEED_PID);
 }
 
-/* 计算视觉速度和力矩前馈并转换到控制轴方向。 参数：frame提供本周期视觉、控制模式和轴方向。*/
+/*计算视觉速度和力矩前馈并转换到控制轴方向。*/
 static PC_Feedforward_t gimbal_feedforward(const Gimbal_Data_t *frame)
 {
     PC_Feedforward_t ff; /*换算到控制坐标系的视觉速度与力矩前馈*/
@@ -787,41 +821,55 @@ static PC_Feedforward_t gimbal_feedforward(const Gimbal_Data_t *frame)
     return ff;
 }
 
-/* 通过角度、速度串级 PID 计算限幅后的 Yaw 力矩。 参数：frame提供Yaw反馈，ff提供视觉速度和力矩前馈。*/
+/*通过角度、速度串级 PID 计算限幅后的 Yaw 力矩。*/
 static void yaw_pid_cal(const Gimbal_Data_t *frame, const PC_Feedforward_t *ff)
 {
+    fp32 torque; /*PID及前馈合成后的目标力矩，Nm*/
+
     pid_type_def *yaw_angle = frame->ai ? &Gimbal_Control.yaw_ai_angle_pid : &Gimbal_Control.yaw_angle_pid; /*本周期使用的Yaw手动或自瞄角度环*/
     pid_type_def *yaw_speed = frame->ai ? &Gimbal_Control.yaw_ai_speed_pid : &Gimbal_Control.yaw_speed_pid; /*本周期使用的Yaw手动或自瞄速度环*/
     fp32 yaw_speed_set = PID_calc(yaw_angle, 0, Gimbal_Control.yaw_angle_error) + ff->yaw_velocity; /*叠加视觉前馈后的Yaw目标角速度，度/s*/
     yaw_speed_set = limit(yaw_speed_set, -yaw_max_speed_dps, yaw_max_speed_dps);
-    fp32 torque = PID_calc(yaw_speed, frame->imu.INS_gyro[0] * RAD_TO_DEG * imu_yaw_sign, yaw_speed_set); /*PID及前馈合成后的目标力矩，Nm*/
+    torque = PID_calc(yaw_speed, frame->imu.INS_gyro[0] * RAD_TO_DEG * imu_yaw_sign, yaw_speed_set);
     torque = limit((torque + ff->yaw_torque) * yaw_output_sign, -ROBOT_YAW_MAX_TORQUE, ROBOT_YAW_MAX_TORQUE);
     Gimbal_Control.yaw_torque = torque;
 }
 
-/*计算Pitch MIT位置或位置、速度双环力矩，并限制机械边界外的输出参数：frame提供Pitch反馈并接收输出，ff提供视觉前馈。*/
+/*计算Pitch MIT位置或位置、速度双环力矩，并限制机械边界外的输出*/
 static void pitch_pid_cal(Gimbal_Data_t *frame, const PC_Feedforward_t *ff)
 {
+#ifdef PITCH_MIT_MODE
+    fp32 offset_rad; /*Pitch外环给出的MIT位置偏移，rad*/
+    fp32 command_relative; /*限幅后的Pitch相对机械水平位目标，度*/
+    fp32 position; /*换算到DM电机输出轴的Pitch目标位置，rad*/
+    fp32 velocity; /*Pitch MIT位置模式的视觉速度前馈，rad/s*/
+    fp32 pitch_ff_torque; /*Pitch位置模式的视觉力矩前馈，Nm*/
+#endif
+#ifndef PITCH_MIT_MODE
+    pid_type_def *pitch_speed; /*本周期使用的Pitch手动或自瞄速度环*/
+    fp32 pitch_speed_set; /*力矩双环的Pitch目标角速度，度/s*/
+    fp32 torque; /*PID及前馈合成后的目标力矩，Nm*/
+#endif
+
     /*本周期使用的Pitch手动或自瞄角度环*/
     pid_type_def *pitch_angle =
         frame->ai ? &Gimbal_Control.pitch_ai_angle_pid : &Gimbal_Control.pitch_angle_pid;
 #ifdef PITCH_MIT_MODE
-    fp32 offset_rad = PID_calc(pitch_angle, 0, Gimbal_Control.pitch_angle_error); /*Pitch外环给出的MIT位置偏移，rad*/
+    offset_rad = PID_calc(pitch_angle, 0, Gimbal_Control.pitch_angle_error);
     offset_rad = limit(offset_rad, -0.03f, 0.03f);
-    /*限幅后的Pitch相对机械水平位目标，度*/
-    fp32 command_relative = limit(frame->mechanical_pitch + offset_rad * RAD_TO_DEG,
+
+    command_relative = limit(frame->mechanical_pitch + offset_rad * RAD_TO_DEG,
                                   frame->calibration.pitch_min_deg, frame->calibration.pitch_max_deg);
-    /*换算到DM电机输出轴的Pitch目标位置，rad*/
-    fp32 position = frame->pitch.DM_ecd + (command_relative - frame->mechanical_pitch) / RAD_TO_DEG *
+
+    position = frame->pitch.DM_ecd + (command_relative - frame->mechanical_pitch) / RAD_TO_DEG *
                                               frame->calibration.pitch_encoder_sign;
     position = limit(position, P_MIN, P_MAX);
     Gimbal_Control.pitch_motor_set = position;
-    /*Pitch MIT位置模式的视觉速度前馈，rad/s*/
-    fp32 velocity = limit(ff->pitch_velocity * frame->calibration.pitch_encoder_sign,
+
+    velocity = limit(ff->pitch_velocity * frame->calibration.pitch_encoder_sign,
                           -pitch_max_speed_dps / RAD_TO_DEG, pitch_max_speed_dps / RAD_TO_DEG);
-    /*Pitch位置模式的视觉力矩前馈，Nm*/
-    fp32 pitch_ff_torque =
-        limit(ff->pitch_torque * PITCH_MIT_PARAM[2], -pitch_max_ff_torque, pitch_max_ff_torque);
+
+    pitch_ff_torque = limit(ff->pitch_torque * PITCH_MIT_PARAM[2], -pitch_max_ff_torque, pitch_max_ff_torque);
     velocity = pitch_limit(velocity * frame->calibration.pitch_encoder_sign,frame) *
                frame->calibration.pitch_encoder_sign;
     pitch_ff_torque = pitch_limit(pitch_ff_torque,frame);
@@ -829,15 +877,13 @@ static void pitch_pid_cal(Gimbal_Data_t *frame, const PC_Feedforward_t *ff)
     frame->pitch_velocity = velocity;
     frame->pitch_torque = pitch_ff_torque * frame->calibration.pitch_encoder_sign;
 #else
-    /*本周期使用的Pitch手动或自瞄速度环*/
-    pid_type_def *pitch_speed =
-        frame->ai ? &Gimbal_Control.pitch_ai_speed_pid : &Gimbal_Control.pitch_speed_pid;
-    fp32 pitch_speed_set = PID_calc(pitch_angle,0,Gimbal_Control.pitch_angle_error) + ff->pitch_velocity*RAD_TO_DEG; /*力矩双环的Pitch目标角速度，度/s*/
+
+    pitch_speed = frame->ai ? &Gimbal_Control.pitch_ai_speed_pid : &Gimbal_Control.pitch_speed_pid;
+    pitch_speed_set = PID_calc(pitch_angle,0,Gimbal_Control.pitch_angle_error) + ff->pitch_velocity*RAD_TO_DEG;
     pitch_speed_set = limit(pitch_speed_set,-pitch_max_speed_dps,pitch_max_speed_dps);
     pitch_speed_set = pitch_limit(pitch_speed_set,frame);
 
-    /*PID及前馈合成后的目标力矩，Nm*/
-    fp32 torque = PID_calc(pitch_speed,frame->imu.INS_gyro[1]*RAD_TO_DEG*frame->calibration.imu_pitch_sign,
+    torque = PID_calc(pitch_speed,frame->imu.INS_gyro[1]*RAD_TO_DEG*frame->calibration.imu_pitch_sign,
                            pitch_speed_set) + ff->pitch_torque;
     torque = limit(torque,-pitch_max_torque,pitch_max_torque);
     torque = pitch_limit(torque,frame);
@@ -849,7 +895,7 @@ static void pitch_pid_cal(Gimbal_Data_t *frame, const PC_Feedforward_t *ff)
 #endif
 }
 
-/* 发送 Yaw 力矩和 Pitch MIT 指令。 参数：frame保存本周期的Pitch位置、速度和力矩指令。*/
+/*发送 Yaw 力矩和 Pitch MIT 指令。*/
 static void gimbal_send(const Gimbal_Data_t *frame)
 {
     CAN_cmd_dm_mit_current(&hfdcan1, CAN1_DM_YAW_TX_ID, Gimbal_Control.yaw_torque);
@@ -862,7 +908,7 @@ static void gimbal_send(const Gimbal_Data_t *frame)
 #endif
 }
 
-/*到达Pitch机械边界时，只保留朝范围内的速度或力矩参数：value为限位坐标系中的速度或力矩，frame提供机械角和上下限。*/
+/*到达Pitch机械边界时，只保留朝范围内的速度或力矩*/
 static fp32 pitch_limit(fp32 value,const Gimbal_Data_t *frame)
 {
     if(frame->mechanical_pitch >= frame->calibration.pitch_max_deg - 0.5f)

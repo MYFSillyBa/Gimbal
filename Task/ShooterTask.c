@@ -112,33 +112,33 @@ extern FDCAN_HandleTypeDef hfdcan2; // 两侧摩擦轮 CAN 总线句柄
 
 Shooter_Control_t Shooter_Control; // 发射机构控制数据
 
-static void shooter_bind_motors(Shooter_Control_t *ctrl /* 待绑定电机和初始化 PID 的发射控制结构 */);
-static fp32 ShooterLimit(fp32 value /* 待限制的数值 */, fp32 min /* 允许的最小值 */, fp32 max /* 允许的最大值 */);
+static void shooter_bind_motors(Shooter_Control_t *ctrl);
+static fp32 ShooterLimit(fp32 value, fp32 min, fp32 max);
 static uint8_t shooter_heat_can_fire(void);
 static void shooter_record_shot(void);
-static void shooter_expire_history(TickType_t now /* 当前系统节拍 */);
-static uint8_t shooter_match_feedback(TickType_t now /* 当前系统节拍 */, uint8_t *index /* 输出匹配到的射击记录下标 */);
-static void shooter_learn_feedback(TickType_t now /* 当前系统节拍 */);
+static void shooter_expire_history(TickType_t now);
+static uint8_t shooter_match_feedback(TickType_t now, uint8_t *index);
+static void shooter_learn_feedback(TickType_t now);
 static void shooter_update_target(void);
 static void shooter_update_speed(void);
-static void shooter_heat_update(int64_t position /* 拨弹电机累计编码器位置 */, uint8_t online /* 发射电机是否均在线 */);
+static void shooter_heat_update(int64_t position, uint8_t online);
 static void shooter_keep_heat_limit_update(void);
-static void shooter_cancel_motion(uint32_t sequence /* 取消动作时同步的单发请求序号 */);
-static void shooter_read_feedback(shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */);
-static void shooter_update_permission(shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */);
-static void shooter_check_ready(shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */);
-static void shooter_stop(const Main_Control_t *control /* 当前主控模式和单发请求 */);
-static void shooter_accept_request(const shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */);
-static void shooter_finish_single(uint8_t shot_detected /* 是否通过摩擦轮掉速检测到出弹 */);
-static void shooter_update_single(uint8_t one_fric_ready /* 单发的瞬时摩擦轮达速标志 */);
-static fp32 shooter_loader_target(ShootMode_e mode /* 当前发射模式 */);
-static void shooter_update_jam(shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */);
-static void shooter_update_loader(shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */);
-static void shooter_calc_current(const shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */);
-static void shooter_send_output(const shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */);
+static void shooter_cancel_motion(uint32_t sequence);
+static void shooter_read_feedback(shooter_frame_t *frame);
+static void shooter_update_permission(shooter_frame_t *frame);
+static void shooter_check_ready(shooter_frame_t *frame);
+static void shooter_stop(const Main_Control_t *control);
+static void shooter_accept_request(const shooter_frame_t *frame);
+static void shooter_finish_single(uint8_t shot_detected);
+static void shooter_update_single(uint8_t one_fric_ready);
+static fp32 shooter_loader_target(ShootMode_e mode);
+static void shooter_update_jam(shooter_frame_t *frame);
+static void shooter_update_loader(shooter_frame_t *frame);
+static void shooter_calc_current(const shooter_frame_t *frame);
+static void shooter_send_output(const shooter_frame_t *frame);
 
 /* 按固定 2 ms 周期调度发射控制。 */
-void Shooter_Task(void *argument /* RTOS 保留参数，本任务未使用 */)
+void Shooter_Task(void *argument)
 {
     const TickType_t period = pdMS_TO_TICKS(SHOOTER_PERIOD_MS); // 任务周期对应的系统节拍数
     TickType_t last_wake = xTaskGetTickCount(); // 上次周期唤醒的系统节拍
@@ -179,7 +179,7 @@ void Shooter_Step(void)
 }
 
 /* 绑定发射电机并初始化速度环和转速初值。 */
-static void shooter_bind_motors(Shooter_Control_t *ctrl /* 待绑定电机和初始化 PID 的发射控制结构 */)
+static void shooter_bind_motors(Shooter_Control_t *ctrl)
 {
     ctrl->loader_motor = get_Shooter_loader_motor_measure_point();
     ctrl->right_fric_motor = get_Shooter_right_motor_measure_point();
@@ -195,7 +195,7 @@ static void shooter_bind_motors(Shooter_Control_t *ctrl /* 待绑定电机和初
 }
 
 /* 将发射参数限制在指定上下限内。 */
-static fp32 ShooterLimit(fp32 value /* 待限制的数值 */, fp32 min /* 允许的最小值 */, fp32 max /* 允许的最大值 */)
+static fp32 ShooterLimit(fp32 value, fp32 min, fp32 max)
 {
     if(value < min)
         return min;
@@ -231,12 +231,12 @@ static void shooter_record_shot(void)
 }
 
 /* 清除超过弹速反馈匹配窗口的射击记录。 */
-static void shooter_expire_history(TickType_t now /* 当前系统节拍 */)
+static void shooter_expire_history(TickType_t now)
 {
     /* 射击记录允许保留的最长节拍数。 */
     const TickType_t maximum_age =
         pdMS_TO_TICKS(speed_delay_ms + speed_window_ms);
-    for (uint8_t i = 0u; i < speed_record_count; i++) // 遍历射击记录的下标
+    for (uint8_t i = 0u; i < speed_record_count; i++) /*射击历史记录下标*/
     {
         if(shot_records[i].valid && (TickType_t)(now - shot_records[i].tick) > maximum_age)
         {
@@ -246,18 +246,21 @@ static void shooter_expire_history(TickType_t now /* 当前系统节拍 */)
 }
 
 /* 按反馈延时选择时间最接近的一条射击记录。 */
-static uint8_t shooter_match_feedback(TickType_t now /* 当前系统节拍 */, uint8_t *index /* 输出匹配到的射击记录下标 */)
+static uint8_t shooter_match_feedback(TickType_t now, uint8_t *index)
 {
     const TickType_t delay = pdMS_TO_TICKS(speed_delay_ms); // 预计出弹至弹速反馈的节拍延时
     const TickType_t window = pdMS_TO_TICKS(speed_window_ms); // 反馈匹配允许的节拍误差
     TickType_t best_error = 0u; // 已找到记录中的最小延时误差
     uint8_t found = 0u; // 是否已找到匹配射击记录
-    for (uint8_t i = 0u; i < speed_record_count; i++) // 遍历射击记录的下标
+    for (uint8_t i = 0u; i < speed_record_count; i++) /*射击历史记录下标*/
     {
+        TickType_t elapsed; // 该次射击至今经过的节拍数
+        TickType_t error; // 记录延时相对预计反馈延时的绝对误差
+
         if(shot_records[i].valid == 0u)
             continue;
-        TickType_t elapsed = (TickType_t)(now - shot_records[i].tick); // 该次射击至今经过的节拍数
-        TickType_t error = elapsed > delay ? elapsed - delay : delay - elapsed; // 记录延时相对预计反馈延时的绝对误差
+        elapsed = (TickType_t)(now - shot_records[i].tick);
+        error = elapsed > delay ? elapsed - delay : delay - elapsed;
         if(error <= window && (found == 0u || error < best_error))
         {
             *index = i;
@@ -269,17 +272,21 @@ static uint8_t shooter_match_feedback(TickType_t now /* 当前系统节拍 */, u
 }
 
 /* 用匹配成功的裁判弹速反馈修正转速模型。 */
-static void shooter_learn_feedback(TickType_t now /* 当前系统节拍 */)
+static void shooter_learn_feedback(TickType_t now)
 {
+    fp32 measured_speed; // 裁判系统最新弹速测量值（m/s）
+    uint8_t index; // 本次弹速反馈匹配的射击记录下标
+    fp32 error; // 目标弹速与实测弹速之差（m/s）
+
     if(BTB_Message.bullet_speed_updated == false)
         return;
-    fp32 measured_speed = BTB_Message.BulletSpeed; // 裁判系统最新弹速测量值（m/s）
-    uint8_t index; // 本次弹速反馈匹配的射击记录下标
+    measured_speed = BTB_Message.BulletSpeed;
+
     BTB_Message.bullet_speed_updated = false;
     if(shooter_match_feedback(now, &index) == 0u)
         return;
     shot_records[index].valid = 0u;
-    fp32 error = bullet_speed - measured_speed; // 目标弹速与实测弹速之差（m/s）
+    error = bullet_speed - measured_speed;
     if(fabsf(error) >= speed_deadband)
     {
         speed_k += speed_k_gain * error;
@@ -309,7 +316,7 @@ static void shooter_update_speed(void)
 }
 
 /* 按有效正向拨弹行程估算热量，并用裁判数据校正。 */
-static void shooter_heat_update(int64_t position /* 拨弹电机累计编码器位置 */, uint8_t online /* 发射电机是否均在线 */)
+static void shooter_heat_update(int64_t position, uint8_t online)
 {
     int64_t forward_position = position * SHOOTER_LOADER_DIRECTION; // 统一正向后的拨弹电机累计编码器位置
     /* 当前是否存在单发或连发请求。 */
@@ -324,10 +331,12 @@ static void shooter_heat_update(int64_t position /* 拨弹电机累计编码器�
     }
     else if(forward_position > shooter_state.heat_high_water)
     {
+        int64_t slot; // 拨弹一槽对应的整数编码器计数
+
         /* 只累计超过历史最远位置的正向行程，倒转后重走旧行程不重复计弹。 */
         shooter_state.heat_progress += forward_position - shooter_state.heat_high_water;
         shooter_state.heat_high_water = forward_position;
-        const int64_t slot = (int64_t)(slot_counts + 0.5f); // 拨弹一槽对应的整数编码器计数
+        slot = (int64_t)(slot_counts + 0.5f);
         while (shooter_state.heat_progress >= slot)
         {
             shooter_state.heat_progress -= slot;
@@ -394,7 +403,7 @@ static void shooter_keep_heat_limit_update(void)
 }
 
 /* 取消待发、单发和倒转动作，并清空拨弹 PID。 */
-static void shooter_cancel_motion(uint32_t sequence /* 取消动作时同步的单发请求序号 */)
+static void shooter_cancel_motion(uint32_t sequence)
 {
     shooter_state.sequence = sequence;
     shooter_state.pending = 0u;
@@ -410,7 +419,7 @@ static void shooter_cancel_motion(uint32_t sequence /* 取消动作时同步的�
 }
 
 /* 读取发射电机和主控请求快照，并检查电机在线状态。 */
-static void shooter_read_feedback(shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */)
+static void shooter_read_feedback(shooter_frame_t *frame)
 {
     taskENTER_CRITICAL();
     frame->loader = *Shooter_Control.loader_motor;
@@ -424,7 +433,7 @@ static void shooter_read_feedback(shooter_frame_t *frame /* 本周期反馈、�
 }
 
 /* 根据遥控、掉线故障、热量和自瞄状态计算发射许可。 */
-static void shooter_update_permission(shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */)
+static void shooter_update_permission(shooter_frame_t *frame)
 {
     const Main_Control_t *control = &frame->control; // 本周期主控请求快照
     if(frame->online == 0u && control->Control_type == Control_Mode && control->Shoot_mode != Shoot_Stop)
@@ -443,7 +452,7 @@ static void shooter_update_permission(shooter_frame_t *frame /* 本周期反馈�
 }
 
 /* 分别更新单发瞬时达速判定和连发持续达速判定。 */
-static void shooter_check_ready(shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */)
+static void shooter_check_ready(shooter_frame_t *frame)
 {
     int16_t threshold = (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm); // 摩擦轮达速判定阈值（rpm）
     /* 两侧摩擦轮方向正确且均达到阈值。 */
@@ -465,7 +474,7 @@ static void shooter_check_ready(shooter_frame_t *frame /* 本周期反馈、许�
 }
 
 /* 停止发射动作；明确停机后才清除掉线故障。 */
-static void shooter_stop(const Main_Control_t *control /* 当前主控模式和单发请求 */)
+static void shooter_stop(const Main_Control_t *control)
 {
     shooter_cancel_motion(control->single_shot_seq);
     shooter_state.ready_ticks = 0u;
@@ -478,7 +487,7 @@ static void shooter_stop(const Main_Control_t *control /* 当前主控模式和�
 }
 
 /* 接收新的单发序号并处理单发、连发之间的切换。 */
-static void shooter_accept_request(const shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */)
+static void shooter_accept_request(const shooter_frame_t *frame)
 {
     const Main_Control_t *control = &frame->control; // 本周期主控请求快照
     if(control->single_shot_seq != shooter_state.sequence)
@@ -508,7 +517,7 @@ static void shooter_accept_request(const shooter_frame_t *frame /* 本周期反�
 }
 
 /* 结束单发动作，按需补计热量并复位拨弹状态。 */
-static void shooter_finish_single(uint8_t shot_detected /* 是否通过摩擦轮掉速检测到出弹 */)
+static void shooter_finish_single(uint8_t shot_detected)
 {
     if(shot_detected && !shooter_state.one_heat_counted)
     {
@@ -527,16 +536,18 @@ static void shooter_finish_single(uint8_t shot_detected /* 是否通过摩擦轮
 }
 
 /* 按原单发逻辑检查达速后掉速或 500 ms 超时。 */
-static void shooter_update_single(uint8_t one_fric_ready /* 单发的瞬时摩擦轮达速标志 */)
+static void shooter_update_single(uint8_t one_fric_ready)
 {
+    uint8_t shot_detected; /* 曾达速且超过最短单发时间后出现掉速。 */
+
     if(shooter_state.one_active == 0u)
         return;
     /* 从开始拨弹计时，倒转也计入 500 ms；曾达速后掉速才视为出弹。 */
     if(one_fric_ready)
         shooter_state.one_fric_ready_seen = 1u;
     shooter_state.one_ticks++;
-    /* 曾达速且超过最短单发时间后出现掉速。 */
-    uint8_t shot_detected = (uint8_t)(shooter_state.one_fric_ready_seen &&
+
+    shot_detected = (uint8_t)(shooter_state.one_fric_ready_seen &&
                                       shooter_state.one_ticks >= SHOOTER_ONE_MIN_TICKS && !one_fric_ready);
     if(shot_detected || shooter_state.one_ticks >= SHOOTER_ONE_TIMEOUT_TICKS)
     {
@@ -545,7 +556,7 @@ static void shooter_update_single(uint8_t one_fric_ready /* 单发的瞬时摩�
 }
 
 /* 按倒转、单发、连发优先级选择拨弹目标转速。 */
-static fp32 shooter_loader_target(ShootMode_e mode /* 当前发射模式 */)
+static fp32 shooter_loader_target(ShootMode_e mode)
 {
     if(shooter_state.reverse_ticks > 0u)
     {
@@ -562,7 +573,7 @@ static fp32 shooter_loader_target(ShootMode_e mode /* 当前发射模式 */)
 }
 
 /* 检查持续堵转并执行有限次数倒转，超限锁定故障。 */
-static void shooter_update_jam(shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */)
+static void shooter_update_jam(shooter_frame_t *frame)
 {
     if(fabsf(frame->loader_target) <= jam_target_min ||
         abs(frame->loader.speed_rpm) >= SHOOTER_JAM_SPEED_RPM || shooter_state.reverse_ticks != 0u)
@@ -588,7 +599,7 @@ static void shooter_update_jam(shooter_frame_t *frame /* 本周期反馈、许�
 }
 
 /* 根据当前许可推进拨弹请求和卡弹状态。 */
-static void shooter_update_loader(shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */)
+static void shooter_update_loader(shooter_frame_t *frame)
 {
     if(frame->enabled == 0u)
     {
@@ -609,7 +620,7 @@ static void shooter_update_loader(shooter_frame_t *frame /* 本周期反馈、�
 }
 
 /* 计算两侧摩擦轮和拨弹电机的限幅电流指令。 */
-static void shooter_calc_current(const shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */)
+static void shooter_calc_current(const shooter_frame_t *frame)
 {
     Shooter_Control.right_current = frame->enabled ? PID_calc(&Shooter_Control.right_fric_pid,
                                                               frame->right.speed_rpm, -frame->fric_target)
@@ -625,7 +636,7 @@ static void shooter_calc_current(const shooter_frame_t *frame /* 本周期反馈
 }
 
 /* 更新发射状态并发送电机电流指令。 */
-static void shooter_send_output(const shooter_frame_t *frame /* 本周期反馈、许可及目标快照 */)
+static void shooter_send_output(const shooter_frame_t *frame)
 {
     Shooter_Control.loader_busy =
         shooter_state.one_active || shooter_state.pending || shooter_state.reverse_ticks > 0u;

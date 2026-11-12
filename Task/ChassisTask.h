@@ -19,10 +19,7 @@ typedef struct
 
 extern Chassis_Control_t Chassis_Control; /* 底盘任务的共享反馈和运动指令。 */
 
-/* 每 4 ms 调度一次底盘控制。
- * 参数说明：
- * argument：RTOS 保留任务参数，本任务未使用。
- */
+/*每 4 ms 调度一次底盘控制。*/
 void Chassis_Task(void *argument);
 
 #endif /* __CHASSISTASK_H__ */

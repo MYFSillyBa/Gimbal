@@ -29,67 +29,33 @@ static fp32 gyro_phase; /* 键鼠变速小陀螺的当前正弦相位，单位 r
 
 Chassis_Control_t Chassis_Control; /* 底盘跟随反馈、PID 状态及本周期运动指令。 */
 
-/* 参数说明：
- * value：待处理的单轴键盘速度，单位为等效摇杆通道值。
- * min_max：允许的正负幅值上限，单位为等效摇杆通道值。
- */
 static fp32 limit_speed(fp32 value, fp32 min_max);
-/* 参数说明：
- * value：待处理的单轴键盘速度，单位为等效摇杆通道值。
- */
+
 static fp32 decay_axis(fp32 value);
-/* 参数说明：
- * positive_key：正方向按键状态，非零表示按下。
- * negative_key：负方向按键状态，非零表示按下。
- * current：上周期单轴键盘速度，单位为等效摇杆通道值。
- */
+
 static fp32 keyboard_axis(uint8_t positive_key, uint8_t negative_key, fp32 current);
-/* 参数说明：
- * ctrl：底盘控制对象，提供反馈、PID 状态或目标指令。
- */
+
 static void follow_init(Chassis_Control_t *ctrl);
-/* 参数说明：
- * angle：待归一化角度，单位 rad。
- */
+
 static fp32 wrap_pi(fp32 angle);
-/* 参数说明：
- * ctrl：底盘控制对象，提供反馈、PID 状态或目标指令。
- */
+
 static uint8_t yaw_online(const Chassis_Control_t *ctrl);
 static fp32 follow_middle(void);
-/* 参数说明：
- * ctrl：底盘控制对象，提供反馈、PID 状态或目标指令。
- * middle：计算 Yaw 偏差所依据的中位，单位 rad。
- */
+
 static fp32 yaw_delta(const Chassis_Control_t *ctrl, fp32 middle);
-/* 参数说明：
- * ctrl：底盘控制对象，提供反馈、PID 状态或目标指令。
- * vx：枪口坐标系 X 轴平移指令，左侧为正，单位沿用板间协议。
- * vy：枪口坐标系 Y 轴平移指令，前方为正，单位沿用板间协议。
- */
+
 static void to_body(Chassis_Control_t *ctrl, fp32 vx, fp32 vy);
 static fp32 gyro_speed(void);
-/* 参数说明：
- * ctrl：底盘控制对象，提供反馈、PID 状态或目标指令。
- */
+
 static void update_rotation(Chassis_Control_t *ctrl);
 static void stop_chassis(void);
-/* 参数说明：
- * vx：输出枪口坐标系 X 轴平移指令，左侧为正，单位沿用板间协议。
- * vy：输出枪口坐标系 Y 轴平移指令，前方为正，单位沿用板间协议。
- */
+
 static void read_translation(fp32 *vx, fp32 *vy);
-/* 参数说明：
- * vx：枪口坐标系 X 轴平移指令，左侧为正，单位沿用板间协议。
- * vy：枪口坐标系 Y 轴平移指令，前方为正，单位沿用板间协议。
- */
+
 static void update_velocity(fp32 vx, fp32 vy);
 static void publish_command(void);
 
-/* 每 4 ms 调度一次底盘控制。
- * 参数说明：
- * argument：RTOS 保留任务参数，本任务未使用。
- */
+/*每 4 ms 调度一次底盘控制。*/
 void Chassis_Task(void *argument)
 {
     const TickType_t period = pdMS_TO_TICKS(4UL); /* 底盘控制周期，换算为 RTOS tick。 */
@@ -106,6 +72,7 @@ void Chassis_Task(void *argument)
         {
             fp32 vx; /* 枪口坐标系 X 轴平移指令，左侧为正，单位沿用板间协议。 */
             fp32 vy; /* 枪口坐标系 Y 轴平移指令，前方为正，单位沿用板间协议。 */
+
             read_translation(&vx, &vy);
             BTB_Message.safe_mode = true;
             update_velocity(vx, vy);
@@ -115,11 +82,7 @@ void Chassis_Task(void *argument)
     }
 }
 
-/* 限制键盘平移指令的最大幅值。
- * 参数说明：
- * value：待处理的单轴键盘速度，单位为等效摇杆通道值。
- * min_max：允许的正负幅值上限，单位为等效摇杆通道值。
- */
+/*限制键盘平移指令的最大幅值。*/
 static fp32 limit_speed(fp32 value, fp32 min_max)
 {
     if(value < -min_max)
@@ -129,10 +92,7 @@ static fp32 limit_speed(fp32 value, fp32 min_max)
     return value;
 }
 
-/* 松开按键后逐步减小单轴速度指令。
- * 参数说明：
- * value：待处理的单轴键盘速度，单位为等效摇杆通道值。
- */
+/*松开按键后逐步减小单轴速度指令。*/
 static fp32 decay_axis(fp32 value)
 {
     if(value > CHASSIS_KEY_DECAY)
@@ -147,12 +107,7 @@ static fp32 decay_axis(fp32 value)
     return 0.0f;
 }
 
-/* 根据正反向按键更新单轴速度指令。
- * 参数说明：
- * positive_key：正方向按键状态，非零表示按下。
- * negative_key：负方向按键状态，非零表示按下。
- * current：上周期单轴键盘速度，单位为等效摇杆通道值。
- */
+/*根据正反向按键更新单轴速度指令。*/
 static fp32 keyboard_axis(uint8_t positive_key, uint8_t negative_key, fp32 current)
 {
     if(positive_key != 0u)
@@ -171,10 +126,7 @@ static fp32 keyboard_axis(uint8_t positive_key, uint8_t negative_key, fp32 curre
     return limit_speed(current, CHASSIS_KEY_MAX);
 }
 
-/* 绑定 Yaw 反馈并初始化底盘跟随 PID。
- * 参数说明：
- * ctrl：底盘控制对象，提供反馈、PID 状态或目标指令。
- */
+/*绑定 Yaw 反馈并初始化底盘跟随 PID。*/
 static void follow_init(Chassis_Control_t *ctrl)
 {
     ctrl->yaw_motor = get_Gimbal_yaw_motor_measure_point();
@@ -182,10 +134,7 @@ static void follow_init(Chassis_Control_t *ctrl)
              Chassis_Follow_PID[4], 0.0f, 0.0f, 80.0f);
 }
 
-/* 将相对角度归一化到正负 π。
- * 参数说明：
- * angle：待归一化角度，单位 rad。
- */
+/*将相对角度归一化到正负 π。*/
 static fp32 wrap_pi(fp32 angle)
 {
     while (angle > CHASSIS_PI)
@@ -200,10 +149,7 @@ static fp32 wrap_pi(fp32 angle)
     return angle;
 }
 
-/* 检查 Yaw 反馈在线且机械标定有效。
- * 参数说明：
- * ctrl：底盘控制对象，提供反馈、PID 状态或目标指令。
- */
+/*检查 Yaw 反馈在线且机械标定有效。*/
 static uint8_t yaw_online(const Chassis_Control_t *ctrl)
 {
     return (uint8_t)(ctrl->yaw_motor->init_flag == 0u &&
@@ -227,22 +173,13 @@ static fp32 follow_middle(void)
     return follow_middle_rad;
 }
 
-/* 将 Yaw 相对指定中位的偏差换算为等效编码器值。
- * 参数说明：
- * ctrl：底盘控制对象，提供反馈、PID 状态或目标指令。
- * middle：计算 Yaw 偏差所依据的中位，单位 rad。
- */
+/*将 Yaw 相对指定中位的偏差换算为等效编码器值。*/
 static fp32 yaw_delta(const Chassis_Control_t *ctrl, fp32 middle)
 {
     return wrap_pi(ctrl->yaw_motor->DM_ecd - middle) * CHASSIS_YAW_RAD_TO_ECD;
 }
 
-/* 把云台坐标系的平移指令旋转到底盘坐标系。
- * 参数说明：
- * ctrl：底盘控制对象，提供反馈、PID 状态或目标指令。
- * vx：枪口坐标系 X 轴平移指令，左侧为正，单位沿用板间协议。
- * vy：枪口坐标系 Y 轴平移指令，前方为正，单位沿用板间协议。
- */
+/*把云台坐标系的平移指令旋转到底盘坐标系。*/
 static void to_body(Chassis_Control_t *ctrl, fp32 vx, fp32 vy)
 {
     fp32 yaw_rad = ctrl->yaw_relative_ecd / 4096.0f * CHASSIS_PI; /* 云台相对车头的偏航角，单位 rad。 */
@@ -267,10 +204,7 @@ static fp32 gyro_speed(void)
     return vz;
 }
 
-/* 按跟随、不跟随或小陀螺模式计算旋转指令。
- * 参数说明：
- * ctrl：底盘控制对象，提供反馈、PID 状态或目标指令。
- */
+/*按跟随、不跟随或小陀螺模式计算旋转指令。*/
 static void update_rotation(Chassis_Control_t *ctrl)
 {
     if(BTB_Message.Keep_flag)
@@ -328,10 +262,7 @@ static void stop_chassis(void)
 }
 
 /*按枪口前方为+Y、左侧为+X，计算键鼠或遥控摇杆的平移指令*/
-/* 参数说明：
- * vx：输出枪口坐标系 X 轴平移指令，左侧为正，单位沿用板间协议。
- * vy：输出枪口坐标系 Y 轴平移指令，前方为正，单位沿用板间协议。
- */
+
 static void read_translation(fp32 *vx, fp32 *vy)
 {
     if(MainControl_IsKMOnline() != 0u)
@@ -343,7 +274,9 @@ static void read_translation(fp32 *vx, fp32 *vy)
     }
     else
     {
-        MainControl_StickInput_t input = MainControl_GetStickInput(); /* 已按控制方向重排的 VT03 摇杆原始通道值。 */
+        MainControl_StickInput_t input; /* 已按控制方向重排的 VT03 摇杆原始通道值。 */
+
+        input = MainControl_GetStickInput();
         key_vx = 0.0f;
         key_vy = 0.0f;
         *vx = -(fp32)input.chassis_x * CHASSIS_STICK_TO_SPEED;
@@ -352,10 +285,7 @@ static void read_translation(fp32 *vx, fp32 *vy)
 }
 
 /*按枪口方向生成底盘三轴指令，Yaw失效时撤销运动许可*/
-/* 参数说明：
- * vx：枪口坐标系 X 轴平移指令，左侧为正，单位沿用板间协议。
- * vy：枪口坐标系 Y 轴平移指令，前方为正，单位沿用板间协议。
- */
+
 static void update_velocity(fp32 vx, fp32 vy)
 {
     if(yaw_online(&Chassis_Control) == 0u)

@@ -38,57 +38,31 @@ static struct
 } control_state; /* 主控制任务私有的按键边沿与模式锁存状态。 */
 static volatile uint8_t remote_turnaround_request; /* 待云台取走的一次掉头请求，0 表示无请求。 */
 
-/* 参数说明：
- * pressed：当前输入是否按下，非零表示按下。
- * released：对应输入的已释放标志，用于判定下一次有效按下沿。
- */
 static uint8_t button_pressed(uint8_t pressed, uint8_t *released);
-/* 参数说明：
- * key：待查询按键的位掩码。
- */
+
 static uint8_t key_pressed(uint16_t key);
-/* 参数说明：
- * mode：切换后生效的 VT03 档位。
- */
+
 static void reset_modes(uint8_t mode);
-/* 参数说明：
- * pressed：当前输入是否按下，非零表示按下。
- * keep_ticks：转为连发所需的保持周期数，单周期 2 ms。
- */
+
 static ShootMode_e fire_mode(uint8_t pressed, uint16_t keep_ticks);
 static void stop_fire(void);
 static void remote_buttons(void);
-/* 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+
 static void remote_modes(const RC_ctrl_t *rc);
-/* 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+
 static void remote_fire(const RC_ctrl_t *rc);
-/* 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+
 static void remote_control(const RC_ctrl_t *rc);
 static void keyboard_buttons(void);
-/* 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+
 static void keyboard_modes(const RC_ctrl_t *rc);
-/* 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+
 static void keyboard_fire(const RC_ctrl_t *rc);
-/* 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+
 static void keyboard_control(const RC_ctrl_t *rc);
 static void update_control(void);
 
-/* 每 2 ms 调度一次主控制。
- * 参数说明：
- * argument：RTOS 保留任务参数，本任务未使用。
- */
+/*每 2 ms 调度一次主控制。*/
 void MainControl_Task(void *argument)
 {
     const TickType_t period = pdMS_TO_TICKS(2UL); /* 主控制周期，换算为 RTOS tick。 */
@@ -120,10 +94,7 @@ uint8_t MainControl_IsKMOnline(void)
     return (uint8_t)(MainControl_IsOnline() != 0u && VT03_Is_KM_Mode() != 0u);
 }
 
-/* 读取有效键鼠模式下指定按键的状态。
- * 参数说明：
- * key：待查询按键的位掩码。
- */
+/*读取有效键鼠模式下指定按键的状态。*/
 uint8_t MainControl_KeyCheck(uint16_t key)
 {
     return (uint8_t)(MainControl_IsKMOnline() != 0u && VT03_Key_Check(key) != 0u);
@@ -156,27 +127,22 @@ uint8_t Allow_TurnAround(void)
                      Gimbal_turnaround_active == 0u);
 }
 
-/* 检测必须先松开再按下的按钮上升沿。
- * 参数说明：
- * pressed：当前输入是否按下，非零表示按下。
- * released：对应输入的已释放标志，用于判定下一次有效按下沿。
- */
+/*检测必须先松开再按下的按钮上升沿。*/
 static uint8_t button_pressed(uint8_t pressed, uint8_t *released)
 {
+    uint8_t edge; /* 此次按下是否经过有效释放，1 表示按下沿。 */
+
     if(pressed == 0u)
     {
         *released = 1u;
         return 0u;
     }
-    uint8_t edge = *released; /* 此次按下是否经过有效释放，1 表示按下沿。 */
+    edge = *released;
     *released = 0u;
     return edge;
 }
 
-/* 检测指定键盘按键的上升沿。
- * 参数说明：
- * key：待查询按键的位掩码。
- */
+/*检测指定键盘按键的上升沿。*/
 static uint8_t key_pressed(uint16_t key)
 {
     uint8_t edge = (uint8_t)(MainControl_KeyCheck(key) != 0u && (control_state.key_release & key) != 0u); /* 指定按键本周期的有效按下沿。 */
@@ -187,10 +153,7 @@ static uint8_t key_pressed(uint16_t key)
     return edge;
 }
 
-/* 切换档位时清除开火、加速和自动动作状态。
- * 参数说明：
- * mode：切换后生效的 VT03 档位。
- */
+/*切换档位时清除开火、加速和自动动作状态。*/
 static void reset_modes(uint8_t mode)
 {
     memset(&control_state, 0, sizeof(control_state));
@@ -207,11 +170,7 @@ static void reset_modes(uint8_t mode)
     BTB_Message.AImode = 0;
 }
 
-/* 根据按下边沿和持续时间产生单发请求或连发模式。
- * 参数说明：
- * pressed：当前输入是否按下，非零表示按下。
- * keep_ticks：转为连发所需的保持周期数，单周期 2 ms。
- */
+/*根据按下边沿和持续时间产生单发请求或连发模式。*/
 static ShootMode_e fire_mode(uint8_t pressed, uint16_t keep_ticks)
 {
     if(pressed == 0u)
@@ -269,10 +228,7 @@ static void remote_buttons(void)
     }
 }
 
-/* 根据遥控开关状态更新底盘和云台模式。
- * 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+/*根据遥控开关状态更新底盘和云台模式。*/
 static void remote_modes(const RC_ctrl_t *rc)
 {
     Main_Control.Chassis_mode = control_state.unfollow == 0u
@@ -283,10 +239,7 @@ static void remote_modes(const RC_ctrl_t *rc)
     Main_Control.Gimbal_mode = control_state.ai != 0u ? Gimbal_AI : Gimbal_Normal;
 }
 
-/* 根据拨轮迟滞阈值产生遥控单发或连发请求。
- * 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+/*根据拨轮迟滞阈值产生遥控单发或连发请求。*/
 static void remote_fire(const RC_ctrl_t *rc)
 {
     if(rc->ch[4] <= REMOTE_FIRE_PRESS)
@@ -303,10 +256,7 @@ static void remote_fire(const RC_ctrl_t *rc)
     }
 }
 
-/* 按按钮、模式和开火顺序处理遥控输入。
- * 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+/*按按钮、模式和开火顺序处理遥控输入。*/
 static void remote_control(const RC_ctrl_t *rc)
 {
     remote_buttons();
@@ -331,10 +281,7 @@ static void keyboard_buttons(void)
         remote_turnaround_request = 1u;
 }
 
-/* 更新键鼠模式并依据板间状态撤销无效加速。
- * 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+/*更新键鼠模式并依据板间状态撤销无效加速。*/
 static void keyboard_modes(const RC_ctrl_t *rc)
 {
     if(BTB_Message.v_power_flag == 0u || BTB_Message.init_flag != 0u)
@@ -348,18 +295,17 @@ static void keyboard_modes(const RC_ctrl_t *rc)
     BTB_Message.AI_Fire_Control = control_state.auto_fire != 0u;
 }
 
-/* 根据鼠标或视觉开火请求选择单发与连发。
- * 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+/*根据鼠标或视觉开火请求选择单发与连发。*/
 static void keyboard_fire(const RC_ctrl_t *rc)
 {
+    uint8_t fire; /* 本周期开火请求，默认来自鼠标左键，可由视觉结果替换。 */
+
     if(control_state.friction == 0u)
     {
         stop_fire();
         return;
     }
-    uint8_t fire = rc->press_l != 0u; /* 本周期开火请求，默认来自鼠标左键，可由视觉结果替换。 */
+    fire = rc->press_l != 0u;
     if(Main_Control.Gimbal_mode == Gimbal_AI && control_state.auto_fire != 0u)
     {
         fire = (uint8_t)(PC_target_available() != 0u && PC_data.fire_ready != 0u);
@@ -367,10 +313,7 @@ static void keyboard_fire(const RC_ctrl_t *rc)
     Main_Control.Shoot_mode = fire_mode(fire, KEYBOARD_KEEP_TICKS);
 }
 
-/* 按按钮、模式和开火顺序处理键鼠输入。
- * 参数说明：
- * rc：本周期 VT03 遥控或键鼠输入。
- */
+/*按按钮、模式和开火顺序处理键鼠输入。*/
 static void keyboard_control(const RC_ctrl_t *rc)
 {
     keyboard_buttons();

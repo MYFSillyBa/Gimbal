@@ -28,7 +28,7 @@ typedef struct
 extern Shooter_Control_t Shooter_Control; // 发射机构共享状态与电流输出
 
 /* 每 2 ms 调度一次发射控制。 */
-void Shooter_Task(void *argument /* RTOS 保留参数，本任务未使用 */);
+void Shooter_Task(void *argument);
 /* 初始化发射控制及本轮请求、卡弹和热量状态。 */
 void Shooter_Init(void);
 /* 推进一次发射控制，由 2 ms 调度周期调用。 */

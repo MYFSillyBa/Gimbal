@@ -68,17 +68,11 @@ uint8_t MainControl_IsOnline(void);
 MainControl_StickInput_t MainControl_GetStickInput(void);
 /* 检查当前是否为有效键鼠控制。 */
 uint8_t MainControl_IsKMOnline(void);
-/* 读取有效键鼠模式下指定按键的状态。
- * 参数说明：
- * key：待查询按键的位掩码。
- */
+/*读取有效键鼠模式下指定按键的状态。*/
 uint8_t MainControl_KeyCheck(uint16_t key);
 /* 检查当前是否为 VT03 摇杆控制档。 */
 uint8_t MainControl_ISVT03Online(void);
-/* 每 2 ms 调度一次主控制。
- * 参数说明：
- * argument：RTOS 保留任务参数，本任务未使用。
- */
+/*每 2 ms 调度一次主控制。*/
 void MainControl_Task(void *argument);
 /* 取走一次掉头请求，并检查当前模式是否允许执行。 */
 uint8_t Allow_TurnAround(void);
