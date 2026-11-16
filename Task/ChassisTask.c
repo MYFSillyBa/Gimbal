@@ -5,23 +5,20 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
-/* 摇杆速度倍率及编码器角度换算参数。 */
+/*仍需标定的参数*/
 static const fp32 CHASSIS_STICK_TO_SPEED = 7.0f; /* 原始摇杆通道值到协议平移速度的倍率。 */
-static const fp32 CHASSIS_PI = 3.1415926535897932f; /* 圆周率，用于弧度与编码器角度换算。 */
-static const fp32 CHASSIS_YAW_RAD_TO_ECD = (HALF_ECD_RANGE / CHASSIS_PI); /* 每弧度对应的等效编码器计数。 */
-
-/* 键鼠小陀螺基准转速、波动幅值及每周期相位增量。 */
 static const fp32 CHASSIS_GYRO_VZ = 7000.0f; /* 键鼠小陀螺基准旋转指令，单位沿用板间协议。 */
 static const fp32 CHASSIS_GYRO_VZ_AMPLITUDE = 500.0f; /* 小陀螺旋转指令的正弦变化幅值。 */
 static const fp32 CHASSIS_GYRO_PHASE_STEP = 0.0251327412f; /* 每 4 ms 周期增加的小陀螺相位，单位 rad。 */
-
-/* 键盘每周期加速、速度上限及松键衰减，沿用摇杆输入单位。 */
 static const fp32 CHASSIS_KEY_STEP = 8.0f; /* 每周期键盘加速步长，单位为等效摇杆通道值。 */
 static const fp32 CHASSIS_KEY_MAX = 1142.0f; /* 键盘单轴指令上限，单位为等效摇杆通道值。 */
 static const fp32 CHASSIS_KEY_DECAY = 32.0f; /* 松键后每周期减速步长，单位为等效摇杆通道值。 */
-
-/*底盘跟随PID*/
 static const fp32 Chassis_Follow_PID[5] = {-18.0f, 0.0f, -70.0f, 5100.0f, 2000.0f}; /* 依次为 Kp、Ki、Kd、输出上限、积分上限，保持原调参值。 */
+
+/*固定参数与运行状态*/
+
+static const fp32 CHASSIS_PI = 3.1415926535897932f; /* 圆周率，用于弧度与编码器角度换算。 */
+static const fp32 CHASSIS_YAW_RAD_TO_ECD = (HALF_ECD_RANGE / CHASSIS_PI); /* 每弧度对应的等效编码器计数。 */
 
 static fp32 key_vx; /* 键盘 X 轴速度累加值，单位为等效摇杆通道值，左侧为正。 */
 static fp32 key_vy; /* 键盘 Y 轴速度累加值，单位为等效摇杆通道值，枪口前方为正。 */

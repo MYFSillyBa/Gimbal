@@ -6,16 +6,18 @@
 #include "task.h"
 #include <string.h>
 
-/* 遥控拨轮开火和释放的迟滞阈值。 */
-static const int16_t REMOTE_FIRE_PRESS = (-330); /* 拨轮不高于此原始通道值时进入开火状态。 */
-static const int16_t REMOTE_FIRE_RELEASE = (-300); /* 拨轮不低于此原始通道值时退出开火状态。 */
-/* 2 ms 周期下，长按 500/150 ms 后转为连发。 */
+/*仍需标定的参数*/
 enum
 {
     REMOTE_KEEP_TICKS = 250, /* 遥控拨轮转连发的保持周期数，单周期 2 ms。 */
-    KEYBOARD_KEEP_TICKS = 75 /* 键鼠开火转连发的保持周期数，单周期 2 ms。 */
+    KEYBOARD_KEEP_TICKS = 75, /* 键鼠开火转连发的保持周期数，单周期 2 ms。 */
 };
+static const int16_t REMOTE_FIRE_PRESS = (-330); /* 拨轮不高于此原始通道值时进入开火状态。 */
+static const int16_t REMOTE_FIRE_RELEASE = (-300); /* 拨轮不低于此原始通道值时退出开火状态。 */
 
+/*固定参数与运行状态*/
+
+/* 2 ms 周期下，长按 500/150 ms 后转为连发。 */
 Main_Control_t Main_Control; /* 各控制任务共享的模式和开火请求。 */
 static struct
 {

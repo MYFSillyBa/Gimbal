@@ -7,43 +7,19 @@
 #include <math.h>
 #include <string.h>
 
+/*仍需标定的参数*/
+
 /*控制实现标记，供宿主测试启用完整云台用例*/
 #define GIMBAL_CONTROL_IMPLEMENTED 1
 /*Pitch默认MIT位置控制；注释后使用角度、速度双环力矩控制*/
 #define PITCH_MIT_MODE
-
-static const fp32 ROBOT_YAW_MAX_TORQUE = 1.0f; /* Yaw 力矩上限，单位 Nm。 */
-
-fp32 fold_lower_limit = 0.0f; /*折叠最小位置，有符号刻度，每圈8192，需实测*/
-fp32 fold_high_limit = 0.0f; /*折叠最大位置，与下限使用同一坐标，需实测*/
-fp32 fold_extend_ecd = 0.0f; /*伸展姿态的绝对目标刻度，DM反馈rad乘8192/(2π)，需实测*/
-fp32 fold_close_ecd = 0.0f; /*折叠姿态的绝对目标刻度，坐标同伸展位置，需实测*/
-fp32 fold_speed_limit = 1000.0f; /*折叠目标每秒最多变化的刻度*/
-volatile fp32 PITCH_FOLD_MIT_PARAM[3] = {5.0f,0.5f,0.0f}; /*MIT的kp、kd、前馈力矩，初调参数*/
-
-fp32 pitch_prefold_limit[2] = {0.0f,0.0f}; /*伸展姿态Pitch上、下限，机械水平位为0，单位度*/
-fp32 pitch_afterfold_limit[2] = {0.0f,0.0f}; /*折叠姿态Pitch上、下限，单位度；两范围交集须在整个折叠行程内安全*/
-
-static const fp32 fold_ecd_to_rad = 6.28318530718f/8192.0f; /*每圈8192刻度到输出轴rad的换算系数*/
-static const fp32 fold_done_error = 20.0f; /*姿态到位允许的位置误差，刻度*/
-static const fp32 fold_done_speed = 0.1f; /*姿态到位允许的折叠角速度，rad/s*/
-static const uint16_t fold_hold_ticks = 50u; /*连续稳定100ms后确认到位，每周期2ms*/
-static fp32 fold_target_ecd; /*限速后的折叠目标刻度*/
-static uint8_t fold_enable_sent; /*折叠电机是否已发送使能*/
-static uint8_t fold_last_key; /*上次E键状态，用于检测按下沿*/
-static uint16_t fold_rearm_ticks; /*折叠使能等待计数，每周期2ms*/
-static uint16_t fold_done_ticks; /*当前姿态连续到位计数*/
-static uint32_t fold_vision_seq; /*姿态到位时的视觉帧号，自动开火须等待后续新帧*/
-
 static const fp32 RAD_TO_DEG = 57.2957795f; /*弧度转角度的换算系数，度/rad*/
+
 enum
 {
-    REARM_TICKS = 100, /*使能后等待200ms，每次2ms*/
-    TURN_TIMEOUT_TICKS = 2500 /*转向动作最长5s，每次2ms*/
+    TURN_TIMEOUT_TICKS = 2500, /*转向动作最长5s，每次2ms*/
 };
-static const fp32 TURN_DONE_DEG = 5.0f; /*转向动作完成的允许误差，度*/
-
-/* 控制周期和初始输出限制；新车 PID 仍需实测整定。 */
+static const fp32 ROBOT_YAW_MAX_TORQUE = 1.0f; /* Yaw 力矩上限，单位 Nm。 */
 static const fp32 yaw_max_speed_dps = 120.0f; /*Yaw目标角速度上限，度/s*/
 static const fp32 pitch_max_speed_dps = 45.0f; /*Pitch目标角速度上限，度/s*/
 #ifdef PITCH_MIT_MODE
@@ -51,44 +27,68 @@ static const fp32 pitch_max_ff_torque = 1.0f; /*Pitch视觉前馈力矩上限，
 #else
 static const fp32 pitch_max_torque = 1.0f; /*Pitch力矩双环的实际输出限幅，Nm*/
 #endif
-static const fp32 control_period_s = 0.002f; /*单次云台控制间隔，s*/
 static const fp32 imu_yaw_sign = 1.0f; /*IMU Yaw正方向到控制坐标系的正反系数*/
 static const fp32 yaw_output_sign = 1.0f; /*Yaw电机力矩输出方向，取1或-1*/
-
-/*PID数组依次为Kp、Ki、Kd、输出限幅、积分限幅；MIT位置环输出rad偏移，力矩双环输出deg/s和Nm*/
+volatile Gimbal_Calibration_t Gimbal_Calibration = { /*新车标定值，采点后填写，完成后将ready设为1*/
+    .ready = 0u, /*标定完成标志，1允许正常控制*/
+    .yaw_forward_rad = 0.0f, /*枪口朝左上被动全向轮时的Yaw反馈，待上车实测*/
+    .pitch_level_rad = 0.0f, /*Pitch水平位电机角，rad*/
+    .pitch_min_deg = -10.0f, /*Pitch机械下限，度*/
+    .pitch_max_deg = 10.0f, /*Pitch机械上限，度*/
+    .pitch_encoder_sign = 1.0f, /*Pitch编码器方向，1或-1*/
+    .imu_pitch_sign = 1.0f, /*IMU Pitch方向，1或-1*/
+    .imu_pitch_zero_deg = 0.0f, /*水平位IMU Pitch读数，度*/
+};
+fp32 fold_lower_limit = 0.0f; /*折叠最小位置，有符号刻度，每圈8192，需实测*/
+fp32 fold_high_limit = 0.0f; /*折叠最大位置，与下限使用同一坐标，需实测*/
+fp32 fold_extend_ecd = 0.0f; /*伸展姿态的绝对目标刻度，DM反馈rad乘8192/(2π)，需实测*/
+fp32 fold_close_ecd = 0.0f; /*折叠姿态的绝对目标刻度，坐标同伸展位置，需实测*/
+fp32 fold_speed_limit = 1000.0f; /*折叠目标每秒最多变化的刻度*/
+volatile fp32 PITCH_FOLD_MIT_PARAM[3] = {5.0f,0.5f,0.0f}; /*MIT的kp、kd、前馈力矩，初调参数*/
+fp32 pitch_prefold_limit[2] = {0.0f,0.0f}; /*伸展姿态Pitch上、下限，机械水平位为0，单位度*/
+fp32 pitch_afterfold_limit[2] = {0.0f,0.0f}; /*折叠姿态Pitch上、下限，单位度；两范围交集须在整个折叠行程内安全*/
+static const fp32 fold_done_error = 20.0f; /*姿态到位允许的位置误差，刻度*/
+static const fp32 fold_done_speed = 0.1f; /*姿态到位允许的折叠角速度，rad/s*/
+static const uint16_t fold_hold_ticks = 50u; /*连续稳定100ms后确认到位，每周期2ms*/
+static const fp32 TURN_DONE_DEG = 5.0f; /*转向动作完成的允许误差，度*/
 volatile fp32 YAW_ANGLE_PID[5] = {4.0f, 0, 0.1f, yaw_max_speed_dps, 0}; /*Yaw手动角度环，参数依次为Kp、Ki、Kd、输出和积分限幅*/
 volatile fp32 YAW_SPEED_PID[5] = {0.012f, 0.0001f, 0, ROBOT_YAW_MAX_TORQUE, 0.2f}; /*Yaw手动速度环，输出为Nm*/
 volatile fp32 PITCH_ANGLE_PID[5] = {600.0f,0.2f,2.0f,6000.0f,1500.0f}; /*Pitch力矩模式手动角度环，输出为度/s*/
 volatile fp32 PITCH_SPEED_PID[5] = {-0.001f,-0.0001f,0.0f,16000.0f,0.0f}; /*Pitch力矩模式手动速度环，输出经力矩限幅*/
-
 volatile fp32 YAW_AI_ANGLE_PID[5] = {4.0f, 0, 0.1f, yaw_max_speed_dps, 0}; /*Yaw自瞄角度环，输出为度/s*/
 volatile fp32 YAW_AI_SPEED_PID[5] = {0.012f, 0.0001f, 0, ROBOT_YAW_MAX_TORQUE, 0.2f}; /*Yaw自瞄速度环，输出为Nm*/
 volatile fp32 PITCH_AI_ANGLE_PID[5] = {   600.0f,  0.2f,   2.0f,  6000.0f,     1500.0f }; /*Pitch力矩模式自瞄角度环，输出为度/s*/
 volatile fp32 PITCH_AI_SPEED_PID[5] = {  -0.001f,  -0.0001f,  0.0f, 16000.0f,     0.0f }; /*Pitch力矩模式自瞄速度环，输出经力矩限幅*/
-
 volatile fp32 PITCH_MIT_PARAM[3] = {20.0f, 0.5f, 0.0f}; /*Pitch的MIT刚度kp、阻尼kd、视觉力矩前馈倍率*/
 volatile fp32 PITCH_MIT_ANGLE_PID[5] = {0.006f, 0, 0, 0.03f, 0}; /*Pitch MIT位置模式的手动外环，输出为rad偏移*/
 volatile fp32 PITCH_MIT_AI_ANGLE_PID[5] = {0.006f, 0, 0, 0.03f, 0}; /*Pitch MIT位置模式的自瞄外环，输出为rad偏移*/
-
 volatile fp32 PITCH_FOLD_ANGLE_PID[5] = {0.0f,0.0f,0.0f,0.0f,0.0f}; /*折叠位置环预留参数，当前折叠由电机MIT位置环控制*/
 volatile fp32 PITCH_FOLD_SPEED_PID[5] = {0.0f,0.0f,0.0f,0.0f,0.0f}; /*折叠速度环预留参数，当前折叠由电机MIT位置环控制*/
+static const fp32 yaw_ff[6] = {0.1f, 1, yaw_max_speed_dps, 0, 1, 0}; /*Yaw视觉前馈的滤波、倍率、限幅及力矩参数*/
+static const fp32 pitch_ff[6] = {0.1f, 1, pitch_max_speed_dps / RAD_TO_DEG, 0, 1, 0}; /*Pitch视觉前馈的滤波、倍率、限幅及力矩参数*/
+
+/*固定参数与运行状态*/
+
+static const fp32 fold_ecd_to_rad = 6.28318530718f/8192.0f; /*每圈8192刻度到输出轴rad的换算系数*/
+static fp32 fold_target_ecd; /*限速后的折叠目标刻度*/
+static uint8_t fold_enable_sent; /*折叠电机是否已发送使能*/
+static uint8_t fold_last_key; /*上次E键状态，用于检测按下沿*/
+static uint16_t fold_rearm_ticks; /*折叠使能等待计数，每周期2ms*/
+static uint16_t fold_done_ticks; /*当前姿态连续到位计数*/
+static uint32_t fold_vision_seq; /*姿态到位时的视觉帧号，自动开火须等待后续新帧*/
+
+enum
+{
+    REARM_TICKS = 100, /*使能后等待200ms，每次2ms*/
+};
+
+static const fp32 control_period_s = 0.002f; /*单次云台控制间隔，s*/
 
 volatile uint8_t Gimbal_turnaround_active; /*掉头或左转动作是否正在执行*/
 volatile uint8_t Gimbal_reverse_flag; /*Yaw是否处于180度反向状态，供底盘跟随使用*/
 volatile uint8_t Gimbal_left_90_active; /*Yaw是否处于左转90度状态，供底盘跟随使用*/
 volatile uint8_t Gimbal_calibration_command; /*调试器提交的采点或应用标定命令，1至5*/
 volatile uint8_t Gimbal_calibration_result; /*标定结果：1成功、2掉线、3模式错误、4顺序错误、5范围错误*/
-/* 新车未标定；采点成功后把实测值填回这里，最后将 ready 改为 1。 */
-volatile Gimbal_Calibration_t Gimbal_Calibration = {
-    .ready = 0u,
-    .yaw_forward_rad = 0.0f, /*枪口朝左上被动全向轮时的Yaw反馈，待上车实测*/
-    .pitch_level_rad = 0.0f,
-    .pitch_min_deg = -10.0f,
-    .pitch_max_deg = 10.0f,
-    .pitch_encoder_sign = 1.0f,
-    .imu_pitch_sign = 1.0f,
-    .imu_pitch_zero_deg = 0.0f,
-};
 Gimbal_Control_t Gimbal_Control; /*云台电机、PID、目标和本周期运行状态*/
 
 extern FDCAN_HandleTypeDef hfdcan1;
@@ -110,8 +110,6 @@ static struct
     fp32 lower_imu; /*下限采点时的IMU Pitch角，度*/
     fp32 upper_imu; /*上限采点时的IMU Pitch角，度*/
 } calibration_capture; /*安全模式下采集的三点原始标定数据*/
-static const fp32 yaw_ff[6] = {0.1f, 1, yaw_max_speed_dps, 0, 1, 0}; /*Yaw视觉前馈的滤波、倍率、限幅及力矩参数*/
-static const fp32 pitch_ff[6] = {0.1f, 1, pitch_max_speed_dps / RAD_TO_DEG, 0, 1, 0}; /*Pitch视觉前馈的滤波、倍率、限幅及力矩参数*/
 
 typedef struct
 {
