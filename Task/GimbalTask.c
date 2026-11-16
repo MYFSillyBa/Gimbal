@@ -14,31 +14,26 @@
 
 static const fp32 ROBOT_YAW_MAX_TORQUE = 1.0f; /* Yaw 力矩上限，单位 Nm。 */
 
-typedef enum
-{
-    mid = 0,   /*保持不变*/
-    down = 1,  /*下降*/
-    up = 2     /*上升*/
-} Pitch_fold_t;  /*折叠云台状态*/
-
-fp32 pitch_fold_length = 0.0f;    /*折叠云台上下高度改变系数*/
-Pitch_fold_t pitch_fold_flag = mid; /*当前折叠动作：mid保持、down下降、up上升*/
-
-fp32 fold_lower_limit = 0.0f;  /*折叠最小位置，有符号刻度，1圈8192，需实测*/
-fp32 fold_high_limit = 0.0f;   /*折叠最大位置，与下限使用同一坐标，需实测*/
-fp32 fold_ecd_scale = 20.0f;   /*每单位长度系数对应的刻度，方向相反时改为负数*/
-fp32 fold_speed_limit = 1000.0f; /*目标位置每秒最多变化的刻度*/
+fp32 fold_lower_limit = 0.0f; /*折叠最小位置，有符号刻度，每圈8192，需实测*/
+fp32 fold_high_limit = 0.0f; /*折叠最大位置，与下限使用同一坐标，需实测*/
+fp32 fold_extend_ecd = 0.0f; /*伸展姿态的绝对目标刻度，DM反馈rad乘8192/(2π)，需实测*/
+fp32 fold_close_ecd = 0.0f; /*折叠姿态的绝对目标刻度，坐标同伸展位置，需实测*/
+fp32 fold_speed_limit = 1000.0f; /*折叠目标每秒最多变化的刻度*/
 volatile fp32 PITCH_FOLD_MIT_PARAM[3] = {5.0f,0.5f,0.0f}; /*MIT的kp、kd、前馈力矩，初调参数*/
 
-static const fp32 fold_ecd_to_rad = 6.28318530718f/8192.0f; /*每圈8192刻度到输出轴rad的换算系数*/
-static fp32 fold_start_ecd; /*本次使能时的折叠反馈起点，刻度*/
-static fp32 fold_target_ecd; /*限速后的折叠目标，刻度*/
-static uint8_t fold_enable_sent; /*折叠电机是否已发送使能*/
-static uint8_t fold_last_flag; /*上一周期的QE动作，用于检测松键*/
-static uint16_t fold_rearm_ticks; /*折叠恢复使能等待计数，每次2ms*/
+fp32 pitch_prefold_limit[2] = {0.0f,0.0f}; /*伸展姿态Pitch上、下限，机械水平位为0，单位度*/
+fp32 pitch_afterfold_limit[2] = {0.0f,0.0f}; /*折叠姿态Pitch上、下限，单位度；两范围交集须在整个折叠行程内安全*/
 
-fp32 pitch_prefold_limit[2] = {0.0f,0.0f};   /*pitch折叠前上、下限位*/
-fp32 pitch_afterfold_limit[2] = {0.0f,0.0f}; /*pitch折叠后上、下限位*/
+static const fp32 fold_ecd_to_rad = 6.28318530718f/8192.0f; /*每圈8192刻度到输出轴rad的换算系数*/
+static const fp32 fold_done_error = 20.0f; /*姿态到位允许的位置误差，刻度*/
+static const fp32 fold_done_speed = 0.1f; /*姿态到位允许的折叠角速度，rad/s*/
+static const uint16_t fold_hold_ticks = 50u; /*连续稳定100ms后确认到位，每周期2ms*/
+static fp32 fold_target_ecd; /*限速后的折叠目标刻度*/
+static uint8_t fold_enable_sent; /*折叠电机是否已发送使能*/
+static uint8_t fold_last_key; /*上次E键状态，用于检测按下沿*/
+static uint16_t fold_rearm_ticks; /*折叠使能等待计数，每周期2ms*/
+static uint16_t fold_done_ticks; /*当前姿态连续到位计数*/
+static uint32_t fold_vision_seq; /*姿态到位时的视觉帧号，自动开火须等待后续新帧*/
 
 static const fp32 RAD_TO_DEG = 57.2957795f; /*弧度转角度的换算系数，度/rad*/
 enum
@@ -86,7 +81,7 @@ volatile uint8_t Gimbal_calibration_result; /*标定结果：1成功、2掉线�
 /* 新车未标定；采点成功后把实测值填回这里，最后将 ready 改为 1。 */
 volatile Gimbal_Calibration_t Gimbal_Calibration = {
     .ready = 0u,
-    .yaw_forward_rad = 0.0f, /*枪口朝左上全向轮（驱动ID1）时的Yaw反馈，待上车实测*/
+    .yaw_forward_rad = 0.0f, /*枪口朝左上被动全向轮时的Yaw反馈，待上车实测*/
     .pitch_level_rad = 0.0f,
     .pitch_min_deg = -10.0f,
     .pitch_max_deg = 10.0f,
@@ -135,10 +130,14 @@ typedef struct
 } Gimbal_Data_t;
 
 /********************************函数声明********************************/
-static void fold_key_read(void);
+static uint8_t fold_key_read(void);
 static uint8_t fold_can_run(const motor_measure_t *motor);
-static uint8_t fold_start(fp32 ecd,fp32 angle);
+static void fold_start(fp32 ecd);
 static void fold_move(fp32 ecd);
+static void fold_check(const motor_measure_t *motor,fp32 ecd);
+static uint8_t fold_pitch_range(uint8_t pose,fp32 *lower,fp32 *upper);
+static uint8_t fold_pitch_safe(void);
+static uint8_t fold_pitch_limit(Gimbal_Data_t *frame);
 static void fold_stop(void);
 static void fold_reset(void);
 static fp32 limit(fp32 value, fp32 minimum, fp32 maximum);
@@ -190,7 +189,7 @@ void Gimbal_Step(void)
     gimbal_send_pose();
     gimbal_calibrate(&frame.yaw, &frame.pitch, &frame.imu);
     Fold_control();
-    if(gimbal_can_run(&frame) == 0u)
+    if(gimbal_can_run(&frame) == 0u || fold_pitch_limit(&frame) == 0u)
     {
         gimbal_stop(&frame);
     }
@@ -249,10 +248,11 @@ void Gimbal_Init(void)
     Gimbal_reverse_flag = 0u;
     Gimbal_left_90_active = 0u;
     left90_request = 0u;
+    fold_last_key = MainControl_KeyCheck(KEY_E);
     fold_reset();
 }
 
-/*按QE更新折叠位置，限位和限速后通过CAN3发送MIT位置指令*/
+/*按预设姿态限速运行，通过CAN3发送折叠电机MIT位置指令*/
 void Fold_control(void)
 {
     fp32 ecd; /*当前折叠电机位置，按每圈8192换算的有符号刻度*/
@@ -262,6 +262,7 @@ void Fold_control(void)
     taskENTER_CRITICAL();
     motor = *fold_motor;
     taskEXIT_CRITICAL();
+    Pitch_Fold_cal();
     if(fold_can_run(&motor) == 0u)
     {
         fold_stop();
@@ -271,11 +272,7 @@ void Fold_control(void)
     ecd = motor.DM_ecd/fold_ecd_to_rad;
     if(fold_enable_sent == 0u)
     {
-        if(fold_start(ecd,motor.DM_ecd) == 0u)
-        {
-            fold_stop();
-            return;
-        }
+        fold_start(ecd);
     }
 
     if(fold_rearm_ticks < REARM_TICKS)
@@ -288,7 +285,9 @@ void Fold_control(void)
     }
     else
     {
+        Gimbal_Control.fold_active = 1u;
         fold_move(ecd);
+        fold_check(&motor,ecd);
     }
 
     Gimbal_Control.fold_motor_set = fold_target_ecd*fold_ecd_to_rad;
@@ -297,23 +296,17 @@ void Fold_control(void)
                    limit(PITCH_FOLD_MIT_PARAM[2],T_MIN,T_MAX));
 }
 
-/*计算Pitch折叠长度系数并更新*/
+/*E按下一次切换伸展或折叠，长按及松键都不改变已选目标*/
 void Pitch_Fold_cal(void)
 {
-    fold_key_read();
-    switch(pitch_fold_flag)
+    uint8_t pressed; /*本周期是否检测到E键按下沿*/
+
+    pressed = fold_key_read();
+    if(pressed != 0u && Gimbal_Control.fold_active != 0u)
     {
-        case up:
-            pitch_fold_length += 5.0f;
-        break;
-
-        case down:
-            pitch_fold_length -= 5.0f;
-        break;
-
-        case mid:
-        default:
-        break;
+        Gimbal_Control.fold_pose = Gimbal_Control.fold_pose == 1u ? 2u : 1u;
+        Gimbal_Control.fold_ready = 0u;
+        fold_done_ticks = 0u;
     }
 }
 
@@ -321,6 +314,13 @@ void Pitch_Fold_cal(void)
 uint8_t Gimbal_AutoFireReady(void)
 {
     return (uint8_t)(Gimbal_Control.active && Gimbal_Control.ai_active &&
+                     Gimbal_Control.fold_active && Gimbal_Control.fold_ready &&
+                     gimbal_motor[2].init_flag == 0u && gimbal_motor[2].ERR < 8u &&
+                     isfinite(gimbal_motor[2].DM_ecd) &&
+                     fabsf(gimbal_motor[2].DM_ecd/fold_ecd_to_rad -
+                           (Gimbal_Control.fold_pose == 1u ? fold_extend_ecd : fold_close_ecd)) <= fold_done_error &&
+                     fabsf(gimbal_motor[2].DM_speed_rpm) <= fold_done_speed &&
+                     PC_data.frame_seq != fold_vision_seq &&
                      Gimbal_Control.aim_target_reachable && Main_Control.Gimbal_mode == Gimbal_AI &&
                      MainControl_IsOnline() && mpu_data.init_flag == 0u && gimbal_motor[0].init_flag == 0u &&
                      gimbal_motor[1].init_flag == 0u && gimbal_motor[0].ERR < 8u &&
@@ -354,18 +354,16 @@ void Gimbal_RequestLeft90Toggle(void)
 }
 
 /********************************功能函数********************************/
-/*检测Pitch折叠按键是否按下，并更新对应状态*/
-static void fold_key_read(void)
+/*只检测E键按下沿，失能和恢复等待期间也消费按键，防止重放旧指令*/
+static uint8_t fold_key_read(void)
 {
-    pitch_fold_flag = mid;
-    if(MainControl_KeyCheck(KEY_E)) /*E优先，包括QE同时按下*/
-    {
-        pitch_fold_flag = down;
-    }
-    else if(MainControl_KeyCheck(KEY_Q))
-    {
-        pitch_fold_flag = up;
-    }
+    uint8_t key; /*当前E键是否按下*/
+    uint8_t pressed; /*由松开变为按下时为1*/
+
+    key = MainControl_KeyCheck(KEY_E);
+    pressed = (uint8_t)(key != 0u && fold_last_key == 0u);
+    fold_last_key = key;
+    return pressed;
 }
 
 /*检查折叠电机反馈、操作许可和位置参数是否有效*/
@@ -378,77 +376,156 @@ static uint8_t fold_can_run(const motor_measure_t *motor)
                      fold_lower_limit < fold_high_limit &&
                      fold_lower_limit*fold_ecd_to_rad >= P_MIN &&
                      fold_high_limit*fold_ecd_to_rad <= P_MAX &&
-                     isfinite(fold_ecd_scale) && fabsf(fold_ecd_scale)>0.000001f &&
+                     isfinite(fold_extend_ecd) && isfinite(fold_close_ecd) &&
+                     fabsf(fold_extend_ecd-fold_close_ecd) > 2.0f*fold_done_error &&
+                     fold_extend_ecd >= fold_lower_limit && fold_extend_ecd <= fold_high_limit &&
+                     fold_close_ecd >= fold_lower_limit && fold_close_ecd <= fold_high_limit &&
+                     motor->DM_ecd >= fold_lower_limit*fold_ecd_to_rad &&
+                     motor->DM_ecd <= fold_high_limit*fold_ecd_to_rad &&
                      isfinite(fold_speed_limit) && fold_speed_limit>0.0f &&
-                     isfinite(pitch_fold_length) &&
                      PITCH_FOLD_MIT_PARAM[0]>0.0f &&
                      PITCH_FOLD_MIT_PARAM[0]<=KP_MAX &&
                      PITCH_FOLD_MIT_PARAM[1]>0.0f &&
                      PITCH_FOLD_MIT_PARAM[1]<=KD_MAX && isfinite(PITCH_FOLD_MIT_PARAM[2]));
 }
 
-/*确认当前位置未越界，记录折叠起点并发送首次使能*/
-static uint8_t fold_start(fp32 ecd,fp32 angle)
+/*从实际位置恢复保持，识别已处于哪个姿态，不主动跳向预设位置*/
+static void fold_start(fp32 ecd)
 {
-    if(angle < fold_lower_limit*fold_ecd_to_rad ||
-       angle > fold_high_limit*fold_ecd_to_rad)
+    fold_target_ecd = ecd;
+    Gimbal_Control.fold_pose = 0u;
+    if(fabsf(ecd-fold_extend_ecd) <= fold_done_error)
     {
-        return 0u;
+        Gimbal_Control.fold_pose = 1u;
     }
-    fold_start_ecd = ecd;
-    fold_target_ecd = limit(ecd,fold_lower_limit,fold_high_limit);
-    pitch_fold_length = (fold_target_ecd-fold_start_ecd)/fold_ecd_scale;
-    pitch_fold_flag = mid;
-    fold_last_flag = mid;
+    else if(fabsf(ecd-fold_close_ecd) <= fold_done_error)
+    {
+        Gimbal_Control.fold_pose = 2u;
+    }
     fold_rearm_ticks = 0u;
     CAN_cmd_dm_enable(&hfdcan3,CAN3_DM_FOLD_TX_ID);
     fold_enable_sent = 1u;
-    return 1u;
 }
 
-/*按QE推进折叠目标，松键时保持反馈位置，到限位后停止累积*/
+/*按已选姿态推进目标；Pitch未进入公共安全范围时保持当前位置*/
 static void fold_move(fp32 ecd)
 {
-    Pitch_Fold_cal();
-    if(pitch_fold_flag == mid && fold_last_flag != mid)
-    {
-        fold_target_ecd = limit(ecd,fold_lower_limit,fold_high_limit);
-    }
-    else
-    {
-        fp32 target; /*由折叠长度系数计算的目标刻度*/
-        fp32 step; /*本周期允许推进的最大刻度*/
+    fp32 target; /*本次选择的绝对预设位置，刻度*/
+    fp32 step; /*本周期目标允许变化的最大刻度*/
 
-        target = fold_start_ecd + pitch_fold_length*fold_ecd_scale;
-        target = limit(target,fold_lower_limit,fold_high_limit);
-        step = fold_speed_limit*control_period_s;
-        fold_target_ecd += limit(target-fold_target_ecd,-step,step);
-        fold_target_ecd = limit(fold_target_ecd,fold_lower_limit,fold_high_limit);
+    if(Gimbal_Control.fold_pose == 0u)
+    {
+        return;
     }
-    pitch_fold_length = (fold_target_ecd-fold_start_ecd)/fold_ecd_scale;
-    fold_last_flag = pitch_fold_flag;
-    Gimbal_Control.fold_active = 1u;
+    target = Gimbal_Control.fold_pose == 1u ? fold_extend_ecd : fold_close_ecd;
+    if(Gimbal_Control.fold_ready == 0u && fold_pitch_safe() == 0u)
+    {
+        fold_target_ecd = ecd;
+        return;
+    }
+    step = fold_speed_limit*control_period_s;
+    fold_target_ecd += limit(target-fold_target_ecd,-step,step);
+    fold_target_ecd = limit(fold_target_ecd,fold_lower_limit,fold_high_limit);
 }
 
-/*失能折叠电机，清除旧目标和按键状态*/
+/*目标推进结束且实际位置、转速连续稳定后，确认当前姿态到位*/
+static void fold_check(const motor_measure_t *motor,fp32 ecd)
+{
+    fp32 target; /*所选姿态的绝对目标刻度*/
+
+    target = Gimbal_Control.fold_pose == 1u ? fold_extend_ecd : fold_close_ecd;
+    if(Gimbal_Control.fold_pose == 0u || fabsf(target-fold_target_ecd) > 0.01f ||
+       fabsf(target-ecd) > fold_done_error || fabsf(motor->DM_speed_rpm) > fold_done_speed)
+    {
+        fold_done_ticks = 0u;
+        Gimbal_Control.fold_ready = 0u;
+        return;
+    }
+    if(fold_done_ticks < fold_hold_ticks)
+    {
+        fold_done_ticks++;
+    }
+    if(fold_done_ticks >= fold_hold_ticks && Gimbal_Control.fold_ready == 0u)
+    {
+        fold_vision_seq = PC_data.frame_seq;
+        Gimbal_Control.fold_ready = 1u;
+    }
+}
+
+/*读取伸展、折叠或过渡阶段的Pitch范围，过渡采用两姿态公共范围*/
+static uint8_t fold_pitch_range(uint8_t pose,fp32 *lower,fp32 *upper)
+{
+    if(!isfinite(pitch_prefold_limit[0]) || !isfinite(pitch_prefold_limit[1]) ||
+       !isfinite(pitch_afterfold_limit[0]) || !isfinite(pitch_afterfold_limit[1]) ||
+       pitch_prefold_limit[0] <= pitch_prefold_limit[1] ||
+       pitch_afterfold_limit[0] <= pitch_afterfold_limit[1])
+    {
+        return 0u;
+    }
+    *lower = fmaxf(pitch_prefold_limit[1],pitch_afterfold_limit[1]);
+    *upper = fminf(pitch_prefold_limit[0],pitch_afterfold_limit[0]);
+    if(pose == 1u)
+    {
+        *lower = pitch_prefold_limit[1];
+        *upper = pitch_prefold_limit[0];
+    }
+    else if(pose == 2u)
+    {
+        *lower = pitch_afterfold_limit[1];
+        *upper = pitch_afterfold_limit[0];
+    }
+    *lower = fmaxf(*lower,Gimbal_Calibration.pitch_min_deg);
+    *upper = fminf(*upper,Gimbal_Calibration.pitch_max_deg);
+    return (uint8_t)(*lower < *upper);
+}
+
+/*折叠前确认Pitch反馈有效并处于公共安全范围，失去反馈时暂停推进*/
+static uint8_t fold_pitch_safe(void)
+{
+    fp32 lower; /*公共Pitch机械下限，度*/
+    fp32 upper; /*公共Pitch机械上限，度*/
+    fp32 pitch; /*当前Pitch机械角，度*/
+    const motor_measure_t *motor = get_Gimbal_pitch_motor_measure_point(); /*Pitch实时反馈*/
+
+    if(Gimbal_Control.active == 0u || !Gimbal_IsCalibrated() || motor->init_flag != 0u ||
+       motor->ERR >= 8u || mpu_data.init_flag != 0u || !isfinite(motor->DM_ecd) ||
+       !fold_pitch_range(0u,&lower,&upper))
+    {
+        return 0u;
+    }
+    pitch = rad_wrap(motor->DM_ecd-Gimbal_Calibration.pitch_level_rad)*RAD_TO_DEG*
+            Gimbal_Calibration.pitch_encoder_sign;
+    return (uint8_t)(pitch >= lower && pitch <= upper);
+}
+
+/*将当前姿态的Pitch范围交给原有目标、速度和力矩限位流程*/
+static uint8_t fold_pitch_limit(Gimbal_Data_t *frame)
+{
+    uint8_t pose; /*稳定到位时采用该姿态范围，否则采用过渡范围*/
+
+    pose = Gimbal_Control.fold_ready ? Gimbal_Control.fold_pose : 0u;
+    return fold_pitch_range(pose,&frame->calibration.pitch_min_deg,&frame->calibration.pitch_max_deg);
+}
+
+/*失能折叠电机并清除旧姿态，按键沿保留以避免恢复时重触发*/
 static void fold_stop(void)
 {
     CAN_cmd_dm_disable(&hfdcan3,CAN3_DM_FOLD_TX_ID);
     fold_reset();
 }
 
-/*清除折叠控制的目标、使能等待和按键状态*/
+/*清除折叠目标、使能等待及到位状态*/
 static void fold_reset(void)
 {
     fold_enable_sent = 0u;
     fold_rearm_ticks = 0u;
-    fold_last_flag = mid;
-    fold_start_ecd = 0.0f;
+    fold_done_ticks = 0u;
     fold_target_ecd = 0.0f;
-    pitch_fold_length = 0.0f;
-    pitch_fold_flag = mid;
+    fold_vision_seq = PC_data.frame_seq;
     Gimbal_Control.fold_motor_set = 0.0f;
     Gimbal_Control.fold_active = 0u;
+    Gimbal_Control.fold_pose = 0u;
+    Gimbal_Control.fold_ready = 0u;
 }
 
 /*限制有限数值范围，非有限输入返回零。*/

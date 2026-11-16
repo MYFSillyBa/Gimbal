@@ -40,6 +40,8 @@ typedef struct {
     fp32 pitch_motor_set; /*DM电机输出轴目标角，rad*/
     fp32 fold_motor_set; /*折叠电机MIT目标位置，rad*/
     uint8_t fold_active; /*折叠电机已使能并完成等待*/
+    uint8_t fold_pose; /*折叠目标姿态：0未选择、1伸展、2折叠；供视觉对接读取*/
+    uint8_t fold_ready; /*所选折叠姿态连续到位，1表示可使用该姿态的标定*/
     fp32 yaw_torque; /*Yaw的MIT力矩指令，Nm*/
     uint8_t active; /*两轴是否已使能且完成恢复等待*/
     uint8_t ai_active; /*本周期是否处于有效自瞄控制*/
@@ -79,7 +81,7 @@ void Gimbal_Step(void);
 void Gimbal_RequestLeft90Toggle(void);
 /*初始化电机、PID和云台动作状态*/
 void Gimbal_Init(void);
-/*根据QE更新折叠长度系数*/
+/*检测E按下沿并切换两个折叠预设姿态*/
 void Pitch_Fold_cal(void);
 /*限位和限速后发送折叠目标位置*/
 void Fold_control(void);
