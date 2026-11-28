@@ -51,20 +51,26 @@ static const fp32 fold_done_error = 20.0f; /*姿态到位允许的位置误差�
 static const fp32 fold_done_speed = 0.1f; /*姿态到位允许的折叠角速度，rad/s*/
 static const uint16_t fold_hold_ticks = 50u; /*连续稳定100ms后确认到位，每周期2ms*/
 static const fp32 TURN_DONE_DEG = 5.0f; /*转向动作完成的允许误差，度*/
+
 volatile fp32 YAW_ANGLE_PID[5] = {4.0f, 0, 0.1f, yaw_max_speed_dps, 0}; /*Yaw手动角度环，参数依次为Kp、Ki、Kd、输出和积分限幅*/
 volatile fp32 YAW_SPEED_PID[5] = {0.012f, 0.0001f, 0, ROBOT_YAW_MAX_TORQUE, 0.2f}; /*Yaw手动速度环，输出为Nm*/
 volatile fp32 PITCH_ANGLE_PID[5] = {600.0f,0.2f,2.0f,6000.0f,1500.0f}; /*Pitch力矩模式手动角度环，输出为度/s*/
 volatile fp32 PITCH_SPEED_PID[5] = {-0.001f,-0.0001f,0.0f,16000.0f,0.0f}; /*Pitch力矩模式手动速度环，输出经力矩限幅*/
+
 volatile fp32 YAW_AI_ANGLE_PID[5] = {4.0f, 0, 0.1f, yaw_max_speed_dps, 0}; /*Yaw自瞄角度环，输出为度/s*/
 volatile fp32 YAW_AI_SPEED_PID[5] = {0.012f, 0.0001f, 0, ROBOT_YAW_MAX_TORQUE, 0.2f}; /*Yaw自瞄速度环，输出为Nm*/
 volatile fp32 PITCH_AI_ANGLE_PID[5] = {   600.0f,  0.2f,   2.0f,  6000.0f,     1500.0f }; /*Pitch力矩模式自瞄角度环，输出为度/s*/
 volatile fp32 PITCH_AI_SPEED_PID[5] = {  -0.001f,  -0.0001f,  0.0f, 16000.0f,     0.0f }; /*Pitch力矩模式自瞄速度环，输出经力矩限幅*/
+
 volatile fp32 PITCH_MIT_PARAM[3] = {20.0f, 0.5f, 0.0f}; /*Pitch的MIT刚度kp、阻尼kd、视觉力矩前馈倍率*/
 volatile fp32 PITCH_MIT_ANGLE_PID[5] = {0.006f, 0, 0, 0.03f, 0}; /*Pitch MIT位置模式的手动外环，输出为rad偏移*/
+
 volatile fp32 PITCH_MIT_AI_ANGLE_PID[5] = {0.006f, 0, 0, 0.03f, 0}; /*Pitch MIT位置模式的自瞄外环，输出为rad偏移*/
+
 volatile fp32 PITCH_FOLD_ANGLE_PID[5] = {0.0f,0.0f,0.0f,0.0f,0.0f}; /*折叠位置环预留参数，当前折叠由电机MIT位置环控制*/
 volatile fp32 PITCH_FOLD_SPEED_PID[5] = {0.0f,0.0f,0.0f,0.0f,0.0f}; /*折叠速度环预留参数，当前折叠由电机MIT位置环控制*/
 static const fp32 yaw_ff[6] = {0.1f, 1, yaw_max_speed_dps, 0, 1, 0}; /*Yaw视觉前馈的滤波、倍率、限幅及力矩参数*/
+
 static const fp32 pitch_ff[6] = {0.1f, 1, pitch_max_speed_dps / RAD_TO_DEG, 0, 1, 0}; /*Pitch视觉前馈的滤波、倍率、限幅及力矩参数*/
 
 /*固定参数与运行状态*/

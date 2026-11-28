@@ -82,6 +82,61 @@
       "problemMatcher": [],
       "dependsOn": "一键编译",
       "dependsOrder": "sequence"
+    },
+  
+    {
+      "label": "STM32 Project Helper: Configure for Debug",
+      "detail": "由 STM32 工程助手管理（调试编译）",
+      "type": "process",
+      "command": "D:\\STM32CubeCLT_1.22.0\\CMake\\bin\\cmake.exe",
+      "args": [
+        "-DACTION=configure",
+        "-P",
+        "d:\\STM32_Design\\dongbing27\\Gimbal\\.vscode\\stm32-debug.cmake"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "PATH": "D:\\STM32CubeCLT_1.22.0\\GNU-tools-for-STM32\\bin;D:\\STM32CubeCLT_1.22.0\\Ninja\\bin;D:\\STM32CubeCLT_1.22.0\\CMake\\bin;${env:PATH}"
+        }
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "problemMatcher": [],
+      "hide": true
+    },
+    {
+      "label": "STM32 Project Helper: Build for Debug",
+      "detail": "由 STM32 工程助手管理（调试编译）",
+      "type": "process",
+      "command": "D:\\STM32CubeCLT_1.22.0\\CMake\\bin\\cmake.exe",
+      "args": [
+        "--build",
+        "--preset",
+        "Debug",
+        "--config",
+        "Debug"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "PATH": "D:\\STM32CubeCLT_1.22.0\\GNU-tools-for-STM32\\bin;D:\\STM32CubeCLT_1.22.0\\Ninja\\bin;D:\\STM32CubeCLT_1.22.0\\CMake\\bin;${env:PATH}"
+        }
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "dependsOn": "STM32 Project Helper: Configure for Debug",
+      "dependsOrder": "sequence",
+      "hide": true
     }
   ]
 }

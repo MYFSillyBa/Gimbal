@@ -1,0 +1,37 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "STM32 Project Helper: Debug",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "openocd",
+      "cwd": "d:\\STM32_Design\\dongbing27\\Gimbal",
+      "executable": "d:\\STM32_Design\\dongbing27\\Gimbal\\build\\Debug\\Gimbal.elf",
+      "preLaunchTask": "STM32 Project Helper: Build for Debug",
+      "loadFiles": [
+        "d:\\STM32_Design\\dongbing27\\Gimbal\\build\\Debug\\Gimbal.elf"
+      ],
+      "gdbPath": "D:\\STM32CubeCLT_1.22.0\\GNU-tools-for-STM32\\bin\\arm-none-eabi-gdb.exe",
+      "armToolchainPath": "D:\\STM32CubeCLT_1.22.0\\GNU-tools-for-STM32\\bin",
+      "serverpath": "D:\\OpenOCD\\bin\\openocd.exe",
+      "searchDir": [
+        "C:\\Users\\MYFSillyB\\AppData\\Local\\CMakeDapLink\\OpenOcdScripts\\9ca928e94ea32d60991eb1644335935b68cafdc0a28088109b873165d98472f9\\scripts"
+      ],
+      "configFiles": [
+        "C:\\Users\\MYFSillyB\\AppData\\Local\\CMakeDapLink\\OpenOcdScripts\\9ca928e94ea32d60991eb1644335935b68cafdc0a28088109b873165d98472f9\\scripts\\target\\stm32h7x.cfg"
+      ],
+      "openOCDPreConfigLaunchCommands": [
+        "source \"C:/Users/MYFSillyB/AppData/Local/CMakeDapLink/OpenOcdScripts/9ca928e94ea32d60991eb1644335935b68cafdc0a28088109b873165d98472f9/scripts/interface/cmsis-dap.cfg\"",
+        "transport select swd"
+      ],
+      "openOCDLaunchCommands": [
+        "adapter speed 1000"
+      ],
+      "rtos": "auto",
+      "presentation": {
+        "group": "STM32 Project Helper (managed)"
+      }
+    }
+  ]
+}
