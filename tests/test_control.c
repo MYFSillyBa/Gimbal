@@ -17,6 +17,7 @@ static BTB_Message_struct chassis_sent;
 RC_ctrl_t rc_ctrl;
 PC_Data_t PC_data;
 BTB_Message_struct BTB_Message;
+volatile uint8_t shooter_test; /*模拟台架测试开关*/
 volatile uint8_t Gimbal_turnaround_active, Gimbal_reverse_flag, Gimbal_left_90_active;
 #define CHECK(c,m) do { if (!(c)) { printf("FAIL: %s\n",m); failures++; } } while (0)
 TickType_t xTaskGetTickCount(void) { return tick; }
@@ -140,5 +141,25 @@ int main(void)
     CHECK(Main_Control.Shoot_mode == Shoot_Keep, "DBUS hold reaches continuous firing at 200 ms");
     rc_ctrl.ch[4]=0; step();
     CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "DBUS dial release stops firing");
+
+    /* 台架无裁判许可时，开关只放行拨轮请求，安全档仍立即停机。 */
+    BTB_Message.Shoot_Heat_flag=0;
+    rc_ctrl.ch[4]=700; step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "default mode blocks DBUS fire without heat permission");
+    shooter_test=1;
+    rc_ctrl.ch[4]=0; step();
+    rc_ctrl.ch[4]=700; step();
+    CHECK(Main_Control.Shoot_mode == Shoot_One, "bench mode permits DBUS single fire without referee");
+    for(unsigned i=0;i<99;i++) step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Keep, "bench mode keeps the 200 ms continuous-fire transition");
+    rc_ctrl.ch[4]=0; step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "bench dial release stops continuous fire");
+    shooter_test=0;
+    rc_ctrl.ch[4]=700; step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "clearing bench mode restores DBUS heat permission");
+    shooter_test=1;
+    rc_ctrl.s[1]=RC_SW_DOWN; step();
+    CHECK(Main_Control.Control_type == Security_Mode && Main_Control.Shoot_mode == Shoot_Stop,
+          "bench mode cannot override the DBUS safety switch");
     printf("control: %u failure(s)\n",failures); return failures != 0;
 }

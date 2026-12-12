@@ -1,4 +1,5 @@
 #include "MainControlTask.h"
+#include "ShooterTask.h"
 #include "GimbalTask.h"
 #include "BSP_VT03.h"
 #include "app_PC.h"
@@ -402,7 +403,7 @@ static void rc_control(const RC_ctrl_t *rc)
         control_state.hold_ticks = 0u;
         return;
     }
-    if(BTB_Message.Shoot_Heat_flag == 0u)
+    if(BTB_Message.Shoot_Heat_flag == 0u && shooter_test == 0u)
     {
         Main_Control.Shoot_mode = Shoot_Fric_On;
         control_state.fire_release = 0u;

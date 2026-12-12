@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+volatile uint8_t shooter_test = 0u; /*台架测试开关：1跳过裁判热量限制，0恢复正常，复位后关闭*/
+
 /*仍需标定的参数*/
 enum
 {
@@ -258,6 +260,8 @@ static uint8_t shooter_heat_can_fire(void)
     fp32 heat_limit = (fp32)BTB_Message.shoot_heat_limit; // 裁判系统热量上限
     const fp32 heat = fmaxf(Shooter_Control.heat, (fp32)BTB_Message.calories); // 本地与裁判估算中的较高热量
 
+    if(shooter_test != 0u)
+        return 1u;
     if(BTB_RefereeIsValid() == 0u || BTB_Message.Shoot_Heat_flag == 0u)
     {
         return 0u;
@@ -420,6 +424,12 @@ static void shooter_keep_heat_limit_update(void)
     fp32 shoot_delta; // 射频计算判别式
     fp32 omega;       // 热量限制后的射频（发/s）
 
+    if(shooter_test != 0u)
+    {
+        Shooter_Control.heat_limited_loader_rad_s =
+            ShooterLimit(SHOOTER_KEEP_MAX_FREQ * SHOOTER_LOADER_RAD_S_PER_HZ, 0.0f, SHOOTER_LOADER_KEEP_RAD_S);
+        return;
+    }
     if(BTB_RefereeIsValid() == 0u || heat_limit <= SHOOTER_HEAT_RESERVED ||
         BTB_Message.Shoot_Heat_flag == 0u || BTB_Message.cooling_value <= 2.0f)
     {

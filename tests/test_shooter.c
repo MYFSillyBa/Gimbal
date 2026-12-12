@@ -107,5 +107,57 @@ int main(void)
     CHECK(loader_disable>0,"security mode disables the DM4310 loader");
     CHECK(Shooter_Control.fault==0,"security mode clears the latched jam fault");
 
+    /* 独立台架没有裁判反馈：开关仅放行热量限制，保留回零和掉线停机。 */
+    CHECK(shooter_test==0u,"bench switch is off at boot");
+    referee_online=0;
+    memset(&BTB_Message,0,sizeof(BTB_Message));
+    Main_Control.Control_type=Control_Mode;
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    Shooter_Init();
+    shooter_test=1;
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    CHECK(!Shooter_Control.loader_home_done && !Shooter_Control.loader_busy,
+          "bench mode still waits for loader homing");
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    step_n(1000);
+    CHECK(Shooter_Control.loader_home_done,"bench loader homing completes without referee");
+    shooter_test=0;
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    CHECK(!Shooter_Control.loader_busy && Shooter_Control.loader_velocity_rad_s==0.0f,
+          "default mode blocks loader fire without referee");
+    shooter_test=1;
+    Main_Control.single_shot_seq++;
+    step_n(1);
+    CHECK(Shooter_Control.loader_busy && Shooter_Control.loader_velocity_rad_s>0.0f,
+          "bench mode permits an actual single-shot loader command without referee");
+    Main_Control.Shoot_mode=Shoot_Keep;
+    step_n(12);
+    CHECK(Shooter_Control.fric_ready && Shooter_Control.loader_velocity_rad_s>0.0f &&
+          Shooter_Control.loader_velocity_rad_s<=SHOOTER_KEEP_MAX_FREQ*SHOOTER_LOADER_RAD_S_PER_HZ+0.01f,
+          "bench continuous fire has a nonzero locally limited speed without cooling data");
+    shooter_test=0;
+    step_n(1);
+    CHECK(Shooter_Control.loader_velocity_rad_s==0.0f,
+          "clearing bench mode immediately restores referee gating");
+    shooter_test=1;
+    shooter_motor[0].init_flag=1;
+    step_n(1);
+    CHECK(Shooter_Control.loader_velocity_rad_s==0.0f && right_command==0 && left_command==0,
+          "bench mode cannot override motor feedback loss");
+    shooter_motor[0].init_flag=0;
+    Main_Control.Control_type=Security_Mode;
+    step_n(1);
+    CHECK(right_command==0 && left_command==0 && Shooter_Control.loader_velocity_rad_s==0.0f,
+          "bench mode cannot override security mode");
+    Main_Control.Control_type=Control_Mode;
+    remote_online=0;
+    step_n(1);
+    CHECK(right_command==0 && left_command==0 && Shooter_Control.loader_velocity_rad_s==0.0f,
+          "bench mode cannot override remote loss");
+
     printf("shooter: %u failure(s)\n",failures); return failures != 0;
 }

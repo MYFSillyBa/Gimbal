@@ -29,6 +29,7 @@ typedef struct
 } Shooter_Control_t;
 
 extern Shooter_Control_t Shooter_Control; // 发射机构共享状态与电流输出
+extern volatile uint8_t shooter_test; /*台架测试开关：1跳过裁判热量限制，0正常运行*/
 
 /* 每 2 ms 调度一次发射控制。 */
 void Shooter_Task(void *argument);
