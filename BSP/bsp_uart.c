@@ -8,13 +8,14 @@
 #include "app_DBUS.h"
 #include "app_IMU.h"
 #include "app_PC.h"
+#include "Vofa.h"
 #include "stm32h723xx.h"
 
 /* ----------------------- External HAL handles ----------------------------- */
 extern UART_HandleTypeDef huart2;
 extern UART_HandleTypeDef huart4;
 extern UART_HandleTypeDef huart8;
-extern UART_HandleTypeDef huart10;
+extern UART_HandleTypeDef huart6;
 
 /* ----------------------- Receive buffers ---------------------------------- */
 extern uint8_t sbus_rx_buf[2][SBUS_RX_BUF_NUM];
@@ -193,7 +194,7 @@ static void VT03_DMA_EnableInterrupts(UART_HandleTypeDef *huart)
 
 void BSP_USART_DBUS_Init(uint32_t *buf0, uint32_t *buf1, uint32_t buf_len)
 {
-    USART_RxDMA_MultiBuffer_Init(&huart10, buf0, buf1, buf_len);
+    USART_RxDMA_MultiBuffer_Init(&huart6, buf0, buf1, buf_len);
 }
 
 void BSP_USART_VT03_Init(uint32_t *buf0, uint32_t *buf1, uint32_t buf_len)
@@ -257,14 +258,14 @@ static void USER_USART_DBUS_RxHandler(UART_HandleTypeDef *huart, uint16_t size)
     if ((dma->CR & DMA_SxCR_CT) == RESET) {
         __HAL_DMA_DISABLE(huart->hdmarx);
         dma->CR |= DMA_SxCR_CT;
-        __HAL_DMA_SET_COUNTER(huart->hdmarx, RC_FRAME_LENGTH * 2);
+        __HAL_DMA_SET_COUNTER(huart->hdmarx, SBUS_RX_BUF_NUM);
         if (size == RC_FRAME_LENGTH) {
             app_DBUS_rx_callback(sbus_rx_buf[0], size);
         }
     } else {
         __HAL_DMA_DISABLE(huart->hdmarx);
         dma->CR &= ~DMA_SxCR_CT;
-        __HAL_DMA_SET_COUNTER(huart->hdmarx, RC_FRAME_LENGTH * 2);
+        __HAL_DMA_SET_COUNTER(huart->hdmarx, SBUS_RX_BUF_NUM);
         if (size == RC_FRAME_LENGTH) {
             app_DBUS_rx_callback(sbus_rx_buf[1], size);
         }
@@ -435,13 +436,16 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
     if (huart->Instance == USART2) {
         return;
-    } else if (huart->Instance == USART10) {
+    } else if (huart->Instance == USART6) {
         USER_USART_DBUS_RxHandler(huart, Size);
     } else if (huart->Instance == UART8) {
         USER_USART_PC_RxHandler(huart, Size);
         return; /* 循环 DMA 不停、不重装；HT/TC/IDLE 共用写入位置。 */
     } else if (huart->Instance == UART4) {
         USER_USART_IMU_RxHandler(huart, Size);
+        return;
+    } else if (huart->Instance == USART10) {
+        Vofa_RxCallback(Vofa_GetRxBuffer(), Size);
         return;
     } else {
         return;

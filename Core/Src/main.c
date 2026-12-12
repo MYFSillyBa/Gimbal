@@ -32,6 +32,7 @@
 #include "app_DBUS.h"
 #include "app_IMU.h"
 #include "app_PC.h"
+#include "Vofa.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -100,6 +101,7 @@ int main(void)
   MX_FDCAN1_Init();
   MX_FDCAN2_Init();
   MX_FDCAN3_Init();
+  MX_USART6_UART_Init();
   MX_USART10_UART_Init();
   MX_USART1_UART_Init();
   MX_UART8_Init();
@@ -115,6 +117,7 @@ int main(void)
 
   VT03_Control_init();
   PC_control_init();
+  Vofa_Init();
   /* USER CODE END 2 */
 
   /* Init scheduler */

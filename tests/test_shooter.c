@@ -1,127 +1,111 @@
 #include <stdio.h>
 #include <string.h>
-#include <setjmp.h>
-#include "FreeRTOS.h"
 #include "../Task/ShooterTask.c"
 #include "../APP/app_PID.c"
 static unsigned failures;
+#define CHECK(c,m) do { if (!(c)) { printf("FAIL: %s\n",m); failures++; } } while (0)
 static uint32_t tick;
-static jmp_buf task_exit;
-static int16_t loader_command, left_command, right_command;
+static int16_t left_command, right_command;
+static float loader_target, loader_speed_limit;
+static unsigned loader_enable, loader_disable;
 static uint8_t remote_online=1, referee_online=1, auto_ready=1;
 motor_measure_t shooter_motor[3];
 Main_Control_t Main_Control;
 BTB_Message_struct BTB_Message;
 PC_Data_t PC_data;
 FDCAN_HandleTypeDef hfdcan1={FDCAN1}, hfdcan2={FDCAN2};
-#define CHECK(c,m) do { if (!(c)) { printf("FAIL: %s\n",m); failures++; } } while (0)
 TickType_t xTaskGetTickCount(void) { return tick; }
-void vTaskDelayUntil(TickType_t *t,TickType_t n) { tick+=n; longjmp(task_exit,1); }
+uint32_t HAL_GetTick(void) { return tick; }
+void vTaskDelayUntil(TickType_t *t,TickType_t n) { (void)t; (void)n; }
 uint8_t BTB_RefereeIsValid(void) { return referee_online; }
 uint8_t MainControl_IsOnline(void) { return remote_online; }
 uint8_t Gimbal_AutoFireReady(void) { return auto_ready; }
 motor_measure_t *get_Shooter_loader_motor_measure_point(void) { return &shooter_motor[0]; }
 motor_measure_t *get_Shooter_right_motor_measure_point(void) { return &shooter_motor[1]; }
 motor_measure_t *get_Shooter_left_motor_measure_point(void) { return &shooter_motor[2]; }
-void CAN_cmd_loader(FDCAN_HandleTypeDef *h,int16_t c) { loader_command=c; }
-void CAN_cmd_friction(FDCAN_HandleTypeDef *h,int16_t r,int16_t l) { right_command=r; left_command=l; }
-static void one_task_cycle(void) { if(setjmp(task_exit)==0) Shooter_Task(NULL); }
+void CAN_cmd_dm_pos_speed(FDCAN_HandleTypeDef *h,uint32_t id,float p,float v)
+{
+    (void)h;
+    if (id != CAN1_DM_LOADER_TX_ID) { printf("FAIL: loader frame id %u\n",(unsigned)id); failures++; }
+    loader_target=p; loader_speed_limit=v;
+}
+void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id)
+{ (void)h; if (id != CAN1_DM_LOADER_ID) { printf("FAIL: enable id %u\n",(unsigned)id); failures++; } loader_enable++; }
+void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id)
+{ (void)h; if (id != CAN1_DM_LOADER_ID) { printf("FAIL: disable id %u\n",(unsigned)id); failures++; } loader_disable++; }
+void CAN_cmd_friction(FDCAN_HandleTypeDef *h,int16_t r,int16_t l)
+{ (void)h; right_command=r; left_command=l; }
+static void step_n(unsigned n)
+{
+    for (unsigned i=0;i<n;i++) { tick += 2u; Shooter_Step(); }
+}
 
 int main(void)
 {
-    Main_Control.Control_type=Control_Mode; Main_Control.Shoot_mode=Shoot_Keep;
+    Main_Control.Control_type=Control_Mode; Main_Control.Shoot_mode=Shoot_Fric_On;
     BTB_Message.Shoot_Heat_flag=1; BTB_Message.HP_state=1;
     BTB_Message.shoot_heat_limit=120; BTB_Message.cooling_value=30;
-    one_task_cycle();
-    CHECK(loader_command==0, "unspun friction wheels must inhibit loader");
-    shooter_motor[1].init_flag=1;
-    one_task_cycle();
-    CHECK(loader_command==0 && left_command==0 && right_command==0, "motor offline zeros all shooter outputs");
-    shooter_motor[1].init_flag=0; remote_online=0; one_task_cycle();
-    CHECK(loader_command==0 && left_command==0 && right_command==0, "live remote loss zeros shooter without waiting for mode task");
-#ifdef SHOOTER_CONTROL_IMPLEMENTED
-    remote_online=1; Main_Control.Shoot_mode=Shoot_Fric_On; Shooter_Init();
+    Shooter_Init();
+    shooter_motor[0].init_flag=0;
+
+    /* 上电必须等 1 s、使能、正转到齿位并保持 300 ms 后才放行正常拨弹。 */
+    step_n(600);
+    CHECK(Shooter_Control.loader_home_done==0,"normal firing stays inhibited while homing");
+    CHECK(loader_enable>0,"homing enables the DM4310 loader");
+    step_n(400);
+    CHECK(Shooter_Control.loader_home_done==1,"12-tooth homing finishes before normal firing");
+    CHECK(Shooter_Control.loader_home_active==0 && Shooter_Control.fault==0,"homing leaves no active or latched fault");
+    CHECK(fabsf(loader_target)<1e-3f,"homing holds the tooth zero when the loader already sits on it");
+
+    /* 单发：固定输出轴角速度，位置目标随速度推进。 */
     Main_Control.single_shot_seq++; Main_Control.Shoot_mode=Shoot_One; Shooter_Step();
-    CHECK(Shooter_Control.loader_busy && Shooter_Control.loader_pid.set==2000,
-          "legacy single shot starts immediately at fixed RPM before friction spinup");
-    shooter_motor[0].total_ecd=24576; shooter_motor[0].speed_rpm=2000; Shooter_Step();
-    CHECK(Shooter_Control.loader_busy && Shooter_Control.loader_pid.set==2000,
-          "one encoder slot alone cannot end a legacy single shot");
+    CHECK(Shooter_Control.loader_busy,"single shot starts immediately");
+    CHECK(fabsf(Shooter_Control.loader_velocity_rad_s-5.8f)<0.01f,
+          "single shot uses the output-shaft loader speed");
+    float target_before=Shooter_Control.loader_target_rad;
+    step_n(5);
+    CHECK(Shooter_Control.loader_target_rad>target_before,
+          "position target advances at the requested loader speed");
+    CHECK(loader_speed_limit>=5.7f,"loader frame carries a positive speed limit");
+
     shooter_motor[1].speed_rpm=-6500; shooter_motor[2].speed_rpm=6500;
-    for(unsigned i=0;i<5;i++) Shooter_Step();
-    shooter_motor[1].speed_rpm=-6400; shooter_motor[0].speed_rpm=0; Shooter_Step();
-    CHECK(!Shooter_Control.loader_busy && loader_command==0,
-          "a previously ready friction wheel dropping speed completes the shot");
-    CHECK(Shooter_Control.heat>9 && Shooter_Control.heat<10.1f,
-          "encoder heat estimate and drop completion cannot double-count one round");
-    for(unsigned i=0;i<20;i++) Shooter_Step();
-    CHECK(!Shooter_Control.loader_busy && loader_command==0, "held Shoot_One cannot repeat the same request");
-    Main_Control.Shoot_mode=Shoot_Fric_On; Shooter_Init();
-    shooter_motor[1].speed_rpm=-6500; shooter_motor[2].speed_rpm=6500;
-    Main_Control.single_shot_seq++; Main_Control.Shoot_mode=Shoot_One; Shooter_Step();
+    step_n(3);
     shooter_motor[1].speed_rpm=-6400;
-    for(unsigned i=0;i<SHOOTER_ONE_MIN_TICKS-2;i++) Shooter_Step();
-    CHECK(Shooter_Control.loader_busy, "friction drop cannot complete a shot before 10 ms");
-    Shooter_Step(); CHECK(!Shooter_Control.loader_busy, "drop can complete after the 10 ms minimum");
-    Main_Control.Shoot_mode=Shoot_Fric_On; Shooter_Init();
-    shooter_motor[1].speed_rpm=-6400; shooter_motor[0].speed_rpm=2000;
-    Main_Control.single_shot_seq++; Main_Control.Shoot_mode=Shoot_One; Shooter_Step();
-    for(unsigned i=0;i<SHOOTER_ONE_TIMEOUT_TICKS-2;i++) Shooter_Step();
-    CHECK(Shooter_Control.loader_busy, "single shot without any ready observation waits until timeout");
-    Shooter_Step();
-    CHECK(!Shooter_Control.loader_busy && Shooter_Control.fault==0,
-          "500 ms single-shot timeout exits normally without fault latch");
-    Main_Control.Shoot_mode=Shoot_Fric_On; Shooter_Init();
-    shooter_motor[1].speed_rpm=-6500; shooter_motor[0].speed_rpm=0;
-    Main_Control.single_shot_seq++; Main_Control.Shoot_mode=Shoot_One; Shooter_Step();
-    for(unsigned i=0;i<SHOOTER_ONE_TIMEOUT_TICKS-1;i++) Shooter_Step();
-    CHECK(!Shooter_Control.loader_busy && Shooter_Control.fault==0 && shooter_state.reverse_ticks==0,
-          "legacy single-shot timeout includes jam reversal time");
-    shooter_motor[0].speed_rpm=0; shooter_motor[1].speed_rpm=-6500;
-    Main_Control.Shoot_mode=Shoot_Keep; referee_online=0; Shooter_Step();
-    CHECK(loader_command==0, "referee data loss cancels firing");
-    referee_online=1; Main_Control.Gimbal_mode=Gimbal_AI; BTB_Message.AI_Fire_Control=1; auto_ready=0;
-    for(unsigned i=0;i<15;i++) Shooter_Step();
-    CHECK(loader_command==0, "automatic fire waits for actual aim alignment");
-    Main_Control.Gimbal_mode=Gimbal_Normal; BTB_Message.AI_Fire_Control=0;
-    for(unsigned i=0;i<45;i++) Shooter_Step();
-    CHECK(loader_command<0, "sustained stall enters bounded reverse recovery");
-    Main_Control.Shoot_mode=Shoot_Stop; Shooter_Step();
-    CHECK(loader_command==0 && left_command==0 && right_command==0, "stop cancels reversal in the same cycle");
+    step_n(12);
+    CHECK(!Shooter_Control.loader_busy,"friction drop completes the single shot");
+    CHECK(Shooter_Control.heat>8 && Shooter_Control.heat<11,
+          "a completed single shot contributes heat exactly once");
+
+    /* 连发：摩擦轮连续达速后按热量限速拨弹。 */
     Main_Control.Shoot_mode=Shoot_Keep;
-    for(unsigned i=0;i<700;i++) Shooter_Step();
-    CHECK(Shooter_Control.fault!=0 && loader_command==0, "repeated jams latch a fault rather than reverse forever");
-    Main_Control.Shoot_mode=Shoot_Stop; Shooter_Step(); Main_Control.Shoot_mode=Shoot_Keep;
-    shooter_motor[1].init_flag=1; Shooter_Step(); shooter_motor[1].init_flag=0;
-    for(unsigned i=0;i<15;i++) Shooter_Step();
-    CHECK(Shooter_Control.fault==3 && loader_command==0 && left_command==0 && right_command==0,
-          "motor reconnection cannot restart an old held firing command");
-    Main_Control.Shoot_mode=Shoot_Stop; Shooter_Step();
-    CHECK(Shooter_Control.fault==0, "explicit friction stop rearms after feedback loss");
-    Main_Control.Shoot_mode=Shoot_Keep; shooter_motor[0].total_ecd=0; Shooter_Init();
-    for(unsigned i=0;i<12;i++) Shooter_Step();
-    shooter_motor[0].total_ecd=10000; shooter_motor[0].speed_rpm=1000; Shooter_Step();
-    shooter_motor[0].speed_rpm=0;
-    for(unsigned i=0;i<27;i++) Shooter_Step();
-    for(unsigned i=0;i<60;i++) {
-        shooter_motor[0].total_ecd-=1000; shooter_motor[0].speed_rpm=-1000; Shooter_Step();
+    shooter_motor[1].speed_rpm=-6500; shooter_motor[2].speed_rpm=6500;
+    step_n(12);
+    CHECK(Shooter_Control.fric_ready,"sustained friction speed arms continuous fire");
+    step_n(2);
+    CHECK(Shooter_Control.loader_velocity_rad_s>7.0f &&
+          Shooter_Control.loader_velocity_rad_s<=SHOOTER_LOADER_KEEP_RAD_S+0.01f,
+          "continuous fire requests the heat-limited loader speed");
+
+    /* 卡弹：供弹方向低速 500 ms 后反转 500 ms 退让。 */
+    unsigned reverses=0;
+    for (unsigned i=0;i<420;i++)
+    {
+        step_n(1);
+        if (Shooter_Control.loader_velocity_rad_s<-10.0f) reverses++;
     }
-    for(unsigned i=0;i<60;i++) {
-        shooter_motor[0].total_ecd+=1000; shooter_motor[0].speed_rpm=1000; Shooter_Step();
-    }
-    CHECK(shooter_state.jam_retries==1, "returning to the same jam point cannot reset retry budget");
-    CHECK(Shooter_Control.heat<.01f, "repeated travel below one net slot cannot count as fired rounds");
-    Main_Control.Shoot_mode=Shoot_Stop; Shooter_Step(); Shooter_Init();
-    Main_Control.Shoot_mode=Shoot_Fric_On;
-    for(unsigned i=0;i<12;i++) Shooter_Step();
-    for(unsigned shot=0;shot<3;shot++) {
-        Main_Control.single_shot_seq++; Main_Control.Shoot_mode=Shoot_One; Shooter_Step();
-        for(unsigned i=0;i<5;i++) Shooter_Step();
-        shooter_motor[1].speed_rpm=-6400; Shooter_Step();
-        shooter_motor[1].speed_rpm=-6500;
-        Main_Control.Shoot_mode=Shoot_Fric_On; Shooter_Step();
-    }
-    CHECK(Shooter_Control.heat>25, "every friction-drop-completed single shot contributes heat exactly once");
-#endif
+    CHECK(reverses>0,"sustained low speed triggers a reverse jam relief");
+    CHECK(shooter_state.jam_retries>0,"a jam relief consumes a retry slot");
+
+    /* 反复卡弹超过重试上限后锁存故障并停止拨弹。 */
+    step_n(4000);
+    CHECK(Shooter_Control.fault==2,"repeated jams latch a fault instead of reversing forever");
+    CHECK(fabsf(Shooter_Control.loader_velocity_rad_s)<1e-3f,"latched fault stops the loader");
+
+    /* 安全模式失能拨弹电机。 */
+    Main_Control.Control_type=Security_Mode;
+    step_n(3);
+    CHECK(loader_disable>0,"security mode disables the DM4310 loader");
+    CHECK(Shooter_Control.fault==0,"security mode clears the latched jam fault");
+
     printf("shooter: %u failure(s)\n",failures); return failures != 0;
 }

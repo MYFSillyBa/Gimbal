@@ -10,17 +10,17 @@
 #define HALF_ECD_RANGE          4096.0f
 #define ECD_RANGE               8192.0f
 
-/* MIT control range constants */
-#define P_MIN      -6.28319f
-#define P_MAX       6.28319f
-#define V_MIN      -30.0f
-#define V_MAX       30.0f
+/* DM协议位置rad、速度rad/s和力矩Nm的映射范围，与电机参数一致 */
+#define P_MIN      -12.56f
+#define P_MAX       12.56f
+#define V_MIN      -314.0f
+#define V_MAX       314.0f
 #define KP_MIN       0.0f
 #define KP_MAX     500.0f
 #define KD_MIN       0.0f
 #define KD_MAX       5.0f
-#define T_MIN      -10.0f
-#define T_MAX       10.0f
+#define T_MIN      -20.0f
+#define T_MAX       20.0f
 
 /* Board-to-board: gimbal -> chassis 0x100, chassis -> gimbal 0x101. */
 #define CAN1_BTB_TX_ID          0x100u
@@ -31,17 +31,23 @@
 #define BTB_REFEREE_TIMEOUT_MS  100u
 #define BTB_BULLET_SPEED_SEQ_MASK 0x02u /* chassis -> gimbal, data[0] bit 1 */
 
-/*Yaw接CAN1，Pitch和折叠电机接CAN3，均沿用DM4310 MIT协议*/
-#define CAN1_DM_YAW_TX_ID       0x01u
-#define CAN1_DM_YAW_RX_ID       0x11u
+/*Yaw为GM6020，接CAN1，电机ID 1使用0x1FF首槽，反馈0x205*/
+#define CAN1_YAW_TX_ID          0x1FFu
+#define CAN1_YAW_RX_ID          0x205u
 
 #define CAN3_DM_PITCH_TX_ID     0x02u
 #define CAN3_DM_PITCH_RX_ID     0x12u
 #define CAN3_DM_FOLD_TX_ID      0x03u
 #define CAN3_DM_FOLD_RX_ID      0x13u
 
-/* DJI motors: CAN1 has loader 2006, CAN2 has two friction wheels. */
-#define CAN1_LOADER_RX_ID       0x201u
+/* 拨弹电机换成 DM4310，接 CAN1，电机 ID 为 5。
+ * 位置速度模式的指令帧是 0x100+ID=0x105，反馈帧是 Master ID=0x15。
+ * 不能沿用 ID 1：0x101 是底盘发来的裁判状态帧，0x11 是 Yaw 反馈，两者都会冲突。 */
+#define CAN1_DM_LOADER_ID       0x05u
+#define CAN1_DM_LOADER_TX_ID    0x105u
+#define CAN1_DM_LOADER_RX_ID    0x15u
+
+/* DJI motors: CAN2 has two friction wheels. */
 #define CAN2_FRIC_RIGHT_RX_ID   0x202u
 #define CAN2_FRIC_LEFT_RX_ID    0x203u
 #define CAN_DJI_CMD_0X200       0x200u
@@ -49,7 +55,7 @@
 typedef struct {
     uint16_t last_ecd;
     uint16_t ecd;
-    uint16_t raw_ecd; /* Raw 16-bit position word from a DM motor feedback frame. */
+    uint16_t raw_ecd; /*电机原始位置，DJI为0~8191，DM为16位协议值*/
     int64_t total_ecd; /* Unwrapped DJI motor encoder, in rotor counts. */
     uint8_t ecd_initialized;
     int16_t speed_rpm;
@@ -58,8 +64,8 @@ typedef struct {
 
     uint8_t ID;
     uint8_t ERR;
-    fp32 DM_ecd;
-    fp32 DM_speed_rpm;
+    fp32 DM_ecd; /*输出轴位置rad，GM6020也换算到此字段供标定和底盘跟随使用*/
+    fp32 DM_speed_rad_s;
     fp32 Torque;
     uint8_t T_MOS;
     uint8_t T_Rotor;
@@ -144,14 +150,15 @@ uint8_t BTB_RefereeIsValid(void);
 void CAN1_BTB_EncoderFeedback(void);
 void CAN1_BTB_UIRefreshRequest(uint8_t refresh_pressed, uint8_t ai_fire_control);
 void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
+void CAN_cmd_yaw(FDCAN_HandleTypeDef *hfdcan, int16_t voltage); /*GM6020 ID1电压指令，限幅±25000*/
 void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
 void CAN_cmd_dm_clear_error(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
+/* 位置速度模式：目标位置 rad 与正值速度上限 rad/s，帧 ID 为 0x100+电机ID。 */
 void CAN_cmd_dm_pos_speed(FDCAN_HandleTypeDef *hfdcan, uint32_t id, fp32 position, fp32 speed);
 void CAN_cmd_dm_mit_current(FDCAN_HandleTypeDef *hfdcan, uint32_t id, fp32 torque);
 void CAN_cmd_dm_mit(FDCAN_HandleTypeDef *hfdcan, uint32_t id,
                      fp32 position, fp32 velocity,
                      fp32 kp, fp32 kd, fp32 torque);
-void CAN_cmd_loader(FDCAN_HandleTypeDef *hfdcan, int16_t loader_current);
 void CAN_cmd_friction(FDCAN_HandleTypeDef *hfdcan, int16_t right_current, int16_t left_current);
 
 int float_to_uint(float x, float x_min, float x_max, int bits);

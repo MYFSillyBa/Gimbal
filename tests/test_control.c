@@ -115,5 +115,30 @@ int main(void)
     vt03_ctrl.rc.init_flag=1; step();
     CHECK(Main_Control.Control_type == Security_Mode && Main_Control.Shoot_mode == Shoot_Stop,
           "remote loss immediately clears controls");
+
+    /* DBUS 接在云台上：VT03 离线时中档接管，VT03 在线时仍优先。 */
+    rc_ctrl.init_flag=0; rc_ctrl.s[1]=RC_SW_MID; rc_ctrl.s[0]=RC_SW_MID; step();
+    CHECK(Main_Control.Control_input == Control_Input_RC && Main_Control.Control_type == Control_Mode,
+          "DBUS mid switch takes over when VT03 is offline");
+    vt03_ctrl.rc.init_flag=0; vt03_ctrl.rc.s[0]=VT03_MODE_N; step(); step();
+    CHECK(Main_Control.Control_input == Control_Input_VT03, "VT03 stick mode takes priority over DBUS");
+    vt03_ctrl.rc.init_flag=1; rc_ctrl.s[1]=RC_SW_DOWN; step();
+    CHECK(Main_Control.Control_type == Security_Mode, "DBUS safe switch forces security mode");
+
+    /* DBUS 遥控映射沿用老工程：上档不跟随并开摩擦轮，拨轮下拨单发。 */
+    vt03_ctrl.rc.init_flag=1; rc_ctrl.init_flag=0; rc_ctrl.s[1]=RC_SW_MID;
+    BTB_Message.Shoot_Heat_flag=1;
+    rc_ctrl.s[0]=RC_SW_MID; step();
+    rc_ctrl.s[0]=RC_SW_UP; rc_ctrl.ch[4]=0; step();
+    CHECK(Main_Control.Chassis_mode == Chassis_Unfollow && Main_Control.Shoot_mode == Shoot_Fric_On,
+          "DBUS up switch selects unfollow and arms the friction wheels");
+    rc_ctrl.ch[4]=700; step();
+    CHECK(Main_Control.Shoot_mode == Shoot_One, "DBUS dial down creates one single-shot request");
+    for(unsigned i=0;i<98;i++) step();
+    CHECK(Main_Control.Shoot_mode != Shoot_Keep, "DBUS hold below 200 ms remains single-shot");
+    step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Keep, "DBUS hold reaches continuous firing at 200 ms");
+    rc_ctrl.ch[4]=0; step();
+    CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "DBUS dial release stops firing");
     printf("control: %u failure(s)\n",failures); return failures != 0;
 }

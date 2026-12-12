@@ -1,32 +1,57 @@
 #include "Vofa.h"
-
 #include "usart.h"
 #include <string.h>
 
-#define VOFA_TAIL_0                 0x00u
-#define VOFA_TAIL_1                 0x00u
-#define VOFA_TAIL_2                 0x80u
-#define VOFA_TAIL_3                 0x7fu
+static uint8_t vofa_rx_buf[VOFA_RX_BUF_NUM];
+volatile uint32_t g_vofa_rx_count;   /* 已收到的 VOFA 帧数 */
+volatile uint16_t g_vofa_last_len;   /* 最近一帧长度 */
+volatile uint8_t  g_vofa_last_frame[VOFA_RX_BUF_NUM]; /* 最近一帧原始数据 */
 
-__attribute__((section(".AXI_SRAM"), aligned(32)))
-static uint8_t vofa_tx_buf[32];
+/* 启动 USART10 的 DMA 空闲接收，VOFA 上位机发来的数据从这里进入。 */
+void Vofa_Init(void)
+{
+    g_vofa_rx_count = 0u;
+    g_vofa_last_len = 0u;
+    (void)HAL_UARTEx_ReceiveToIdle_DMA(&huart10, vofa_rx_buf, VOFA_RX_BUF_NUM);
+}
 
+/* 返回接收缓冲首地址，供 bsp_uart 在回调中取数据。 */
+uint8_t *Vofa_GetRxBuffer(void)
+{
+    return vofa_rx_buf;
+}
+
+/* 保存一帧原始接收数据；HAL 已停掉接收时重新挂起。 */
+void Vofa_RxCallback(const uint8_t *buf, uint16_t len)
+{
+    uint16_t copy = (len < VOFA_RX_BUF_NUM) ? len : VOFA_RX_BUF_NUM;
+
+    g_vofa_last_len = copy;
+    if(buf != NULL && copy > 0u)
+    {
+        memcpy((void *)g_vofa_last_frame, buf, copy);
+    }
+    g_vofa_rx_count++;
+
+    if(huart10.RxState != HAL_UART_STATE_BUSY_RX)
+    {
+        (void)HAL_UARTEx_ReceiveToIdle_DMA(&huart10, vofa_rx_buf, VOFA_RX_BUF_NUM);
+    }
+}
+
+/* 发送 4 个 float 的 VOFA JustFloat 帧，阻塞发送 20 字节。 */
 void Vofa_Send4Float(fp32 data1, fp32 data2, fp32 data3, fp32 data4)
 {
-    if (huart10.gState != HAL_UART_STATE_READY) {
-        return;
-    }
+    uint8_t frame[20];
 
-    memcpy(&vofa_tx_buf[0],  &data1, sizeof(fp32));
-    memcpy(&vofa_tx_buf[4],  &data2, sizeof(fp32));
-    memcpy(&vofa_tx_buf[8],  &data3, sizeof(fp32));
-    memcpy(&vofa_tx_buf[12], &data4, sizeof(fp32));
+    memcpy(&frame[0], &data1, sizeof(fp32));
+    memcpy(&frame[4], &data2, sizeof(fp32));
+    memcpy(&frame[8], &data3, sizeof(fp32));
+    memcpy(&frame[12], &data4, sizeof(fp32));
+    frame[16] = 0x00u;
+    frame[17] = 0x00u;
+    frame[18] = 0x80u;
+    frame[19] = 0x7fu;
 
-    vofa_tx_buf[16] = VOFA_TAIL_0;
-    vofa_tx_buf[17] = VOFA_TAIL_1;
-    vofa_tx_buf[18] = VOFA_TAIL_2;
-    vofa_tx_buf[19] = VOFA_TAIL_3;
-
-    SCB_CleanDCache_by_Addr((uint32_t *)vofa_tx_buf, sizeof(vofa_tx_buf));
-    (void)HAL_UART_Transmit_DMA(&huart10, vofa_tx_buf, 20u);
+    (void)HAL_UART_Transmit(&huart10, frame, 20u, 5u);
 }

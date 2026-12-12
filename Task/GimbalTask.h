@@ -42,7 +42,7 @@ typedef struct {
     uint8_t fold_active; /*折叠电机已使能并完成等待*/
     uint8_t fold_pose; /*折叠目标姿态：0未选择、1伸展、2折叠；供视觉对接读取*/
     uint8_t fold_ready; /*所选折叠姿态连续到位，1表示可使用该姿态的标定*/
-    fp32 yaw_torque; /*Yaw的MIT力矩指令，Nm*/
+    fp32 yaw_voltage; /*GM6020的电压指令，范围±25000*/
     uint8_t active; /*两轴是否已使能且完成恢复等待*/
     uint8_t ai_active; /*本周期是否处于有效自瞄控制*/
     uint8_t aim_target_reachable; /*原始自瞄Pitch目标是否位于机械限位内*/
@@ -56,12 +56,12 @@ extern volatile uint8_t Gimbal_calibration_command; /*调试器提交的采点�
 extern volatile uint8_t Gimbal_calibration_result; /*1成功，2掉线，3非安全模式，4顺序错误，5范围错误*/
 
 extern volatile fp32 YAW_ANGLE_PID[5]; /*Yaw手动角度环，参数依次为Kp、Ki、Kd、输出和积分限幅*/
-extern volatile fp32 YAW_SPEED_PID[5]; /*Yaw手动速度环，输出为Nm*/
+extern volatile fp32 YAW_SPEED_PID[5]; /*Yaw手动速度环，输出GM6020电压指令*/
 extern volatile fp32 PITCH_ANGLE_PID[5]; /*Pitch力矩模式手动角度环，输出为度/s*/
 extern volatile fp32 PITCH_SPEED_PID[5]; /*Pitch力矩模式手动速度环，输出经力矩限幅*/
 
 extern volatile fp32 YAW_AI_ANGLE_PID[5]; /*Yaw自瞄角度环，输出为度/s*/
-extern volatile fp32 YAW_AI_SPEED_PID[5]; /*Yaw自瞄速度环，输出为Nm*/
+extern volatile fp32 YAW_AI_SPEED_PID[5]; /*Yaw自瞄速度环，输出GM6020电压指令*/
 extern volatile fp32 PITCH_AI_ANGLE_PID[5]; /*Pitch力矩模式自瞄角度环，输出为度/s*/
 extern volatile fp32 PITCH_AI_SPEED_PID[5]; /*Pitch力矩模式自瞄速度环，输出经力矩限幅*/
 

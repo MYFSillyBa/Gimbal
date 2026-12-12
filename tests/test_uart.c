@@ -12,15 +12,17 @@
 #include "../APP/app_IMU.c"
 #include "../APP/app_PC.c"
 #include "irq_under_test.h"
-USART_TypeDef test_uart2, test_uart4, test_uart8, test_uart10;
-static DMA_Stream_TypeDef stream2,stream4,stream8,stream10;
+USART_TypeDef test_uart2, test_uart4, test_uart8, test_uart6, test_uart10;
+static DMA_Stream_TypeDef stream2,stream4,stream8,stream6;
 DMA_HandleTypeDef hdma_usart2_rx={.Instance=&stream2};
-static DMA_HandleTypeDef dma4={.Instance=&stream4},dma8={.Instance=&stream8},dma10={.Instance=&stream10};
+static DMA_HandleTypeDef dma4={.Instance=&stream4},dma8={.Instance=&stream8},dma6={.Instance=&stream6};
 UART_HandleTypeDef huart2={.Instance=USART2,.hdmarx=&hdma_usart2_rx};
 UART_HandleTypeDef huart4={.Instance=UART4,.hdmarx=&dma4};
 UART_HandleTypeDef huart8={.Instance=UART8,.hdmarx=&dma8};
-UART_HandleTypeDef huart10={.Instance=USART10,.hdmarx=&dma10};
+UART_HandleTypeDef huart6={.Instance=USART6,.hdmarx=&dma6};
 BTB_Message_struct BTB_Message;
+void Vofa_RxCallback(const uint8_t *b,uint16_t n){(void)b;(void)n;}
+uint8_t *Vofa_GetRxBuffer(void){return NULL;}
 static unsigned failures, starts, fail_start;
 #define CHECK(c,m) do { if (!(c)) { printf("FAIL: %s\n",m); failures++; } } while (0)
 HAL_StatusTypeDef HAL_UART_AbortReceive(UART_HandleTypeDef *h) { h->hdmarx->Instance->CR=0; return HAL_OK; }
@@ -37,6 +39,13 @@ static void hi83(uint8_t f[50],float yaw)
 }
 int main(void)
 {
+    DBus_Control_init();
+    CHECK(stream6.NDTR <= sizeof(sbus_rx_buf[0]), "initial DBUS DMA length fits a bank");
+    HAL_UARTEx_RxEventCallback(&huart6, 0u);
+    CHECK(stream6.NDTR <= sizeof(sbus_rx_buf[1]), "DBUS rearm fits the second bank");
+    HAL_UARTEx_RxEventCallback(&huart6, 0u);
+    CHECK(stream6.NDTR <= sizeof(sbus_rx_buf[0]), "DBUS rearm fits the first bank");
+
     uint8_t f[50]; hi83(f,10); IMU_control_init();
     CHECK(huart4.RxXferSize==IMU_RX_BUF_NUM && stream4.NDTR==IMU_RX_BUF_NUM, "UART4 transfer fits its actual DMA bank");
     memcpy(imu_rx_buf[0],f,32); HAL_UARTEx_RxEventCallback(&huart4,32);

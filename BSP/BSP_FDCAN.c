@@ -11,7 +11,6 @@ static void btb_heart_beat(void *btb);
 static void btb_clear_cnt(void *btb);
 static void get_motor_measure_dji(motor_measure_t *motor, const uint8_t data[8]);
 static void get_motor_measure_dm(motor_measure_t *motor, const uint8_t data[8]);
-static void update_loader_round(motor_measure_t *motor);
 static void fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, const uint8_t data[8]);
 
 motor_measure_t gimbal_motor[3] = {
@@ -135,18 +134,10 @@ static void get_motor_measure_dm(motor_measure_t *motor, const uint8_t data[8])
     motor->ERR = (data[0] >> 4) & 0x0Fu;
     motor->raw_ecd = (uint16_t)((uint16_t)data[1] << 8 | data[2]);
     motor->DM_ecd = (fp32)motor->raw_ecd / 65535.0f * (P_MAX - P_MIN) + P_MIN;
-    motor->DM_speed_rpm = (fp32)((uint16_t)data[3] << 4 | (data[4] >> 4)) / 4095.0f * (V_MAX - V_MIN) + V_MIN; /* rad/s */
+    motor->DM_speed_rad_s = (fp32)((uint16_t)data[3] << 4 | (data[4] >> 4)) / 4095.0f * (V_MAX - V_MIN) + V_MIN; /* rad/s */
     motor->Torque = (fp32)(((uint16_t)(data[4] & 0x0Fu) << 8) | data[5]) / 4095.0f * (T_MAX - T_MIN) + T_MIN;
     motor->T_MOS = data[6];
     motor->T_Rotor = data[7];
-}
-
-static void update_loader_round(motor_measure_t *motor)
-{
-    int64_t position = motor->total_ecd % (36 * 8192);
-    if (position < 0) position += 36 * 8192;
-    motor->flag_ecd = (int32_t)position;
-    motor->flag = (int16_t)(position / 8192);
 }
 
 void FDCAN_filter_Init(void)
@@ -255,14 +246,18 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
                 btb_referee_seen = 1u;
                 break;
 
-            case CAN1_DM_YAW_RX_ID:
-                get_motor_measure_dm(&gimbal_motor[1], rx_data);
+            case CAN1_YAW_RX_ID:
+                get_motor_measure_dji(&gimbal_motor[1], rx_data);
+                gimbal_motor[1].ID = 1u;
+                gimbal_motor[1].ERR = 0u; /*GM6020最后一字节为保留位*/
+                gimbal_motor[1].raw_ecd = gimbal_motor[1].ecd;
+                gimbal_motor[1].DM_ecd = (fp32)gimbal_motor[1].ecd * 6.283185307f / ECD_RANGE;
+                gimbal_motor[1].DM_speed_rad_s = (fp32)gimbal_motor[1].speed_rpm * 6.283185307f / 60.0f;
                 motor_clear_cnt(&gimbal_motor[1]);
                 break;
 
-            case CAN1_LOADER_RX_ID:
-                get_motor_measure_dji(&shooter_motor[0], rx_data);
-                update_loader_round(&shooter_motor[0]);
+            case CAN1_DM_LOADER_RX_ID:
+                get_motor_measure_dm(&shooter_motor[0], rx_data);
                 motor_clear_cnt(&shooter_motor[0]);
                 break;
 
@@ -319,6 +314,19 @@ static void fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, const uint8_t d
         g_fdcan_tx_error_count++;
         g_fdcan_tx_last_error_id = id;
     }
+}
+
+/*通过0x1FF首槽发送GM6020 ID1电压，其他槽清零*/
+void CAN_cmd_yaw(FDCAN_HandleTypeDef *hfdcan, int16_t voltage)
+{
+    uint8_t data[8] = {0}; /*四台GM6020的电压指令*/
+    if(voltage > 25000)
+        voltage = 25000;
+    if(voltage < -25000)
+        voltage = -25000;
+    data[0] = (uint8_t)((uint16_t)voltage >> 8);
+    data[1] = (uint8_t)voltage;
+    fdcan_send(CAN1_YAW_TX_ID, hfdcan, data);
 }
 
 void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *hfdcan, uint32_t id)
@@ -420,15 +428,6 @@ void CAN_cmd_dm_mit(FDCAN_HandleTypeDef *hfdcan, uint32_t id,
     data[7] = (uint8_t)(t_int & 0xFF);
 
     fdcan_send(id, hfdcan, data);
-}
-
-void CAN_cmd_loader(FDCAN_HandleTypeDef *hfdcan, int16_t loader_current)
-{
-    uint8_t data[8] = {0};
-
-    data[0] = (uint8_t)(loader_current >> 8);
-    data[1] = (uint8_t)loader_current;
-    fdcan_send(CAN_DJI_CMD_0X200, hfdcan, data);
 }
 
 void CAN_cmd_friction(FDCAN_HandleTypeDef *hfdcan, int16_t right_current, int16_t left_current)

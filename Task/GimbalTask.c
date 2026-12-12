@@ -19,7 +19,7 @@ enum
 {
     TURN_TIMEOUT_TICKS = 2500, /*转向动作最长5s，每次2ms*/
 };
-static const fp32 ROBOT_YAW_MAX_TORQUE = 1.0f; /* Yaw 力矩上限，单位 Nm。 */
+static const fp32 yaw_voltage_limit = 25000.0f; /*GM6020电压指令绝对上限*/
 static const fp32 yaw_max_speed_dps = 120.0f; /*Yaw目标角速度上限，度/s*/
 static const fp32 pitch_max_speed_dps = 45.0f; /*Pitch目标角速度上限，度/s*/
 #ifdef PITCH_MIT_MODE
@@ -28,7 +28,7 @@ static const fp32 pitch_max_ff_torque = 1.0f; /*Pitch视觉前馈力矩上限，
 static const fp32 pitch_max_torque = 1.0f; /*Pitch力矩双环的实际输出限幅，Nm*/
 #endif
 static const fp32 imu_yaw_sign = 1.0f; /*IMU Yaw正方向到控制坐标系的正反系数*/
-static const fp32 yaw_output_sign = 1.0f; /*Yaw电机力矩输出方向，取1或-1*/
+static const fp32 yaw_output_sign = 1.0f; /*Yaw电压指令输出方向，取1或-1*/
 volatile Gimbal_Calibration_t Gimbal_Calibration = { /*新车标定值，采点后填写，完成后将ready设为1*/
     .ready = 0u, /*标定完成标志，1允许正常控制*/
     .yaw_forward_rad = 0.0f, /*枪口朝左上被动全向轮时的Yaw反馈，待上车实测*/
@@ -53,12 +53,12 @@ static const uint16_t fold_hold_ticks = 50u; /*连续稳定100ms后确认到位�
 static const fp32 TURN_DONE_DEG = 5.0f; /*转向动作完成的允许误差，度*/
 
 volatile fp32 YAW_ANGLE_PID[5] = {4.0f, 0, 0.1f, yaw_max_speed_dps, 0}; /*Yaw手动角度环，参数依次为Kp、Ki、Kd、输出和积分限幅*/
-volatile fp32 YAW_SPEED_PID[5] = {0.012f, 0.0001f, 0, ROBOT_YAW_MAX_TORQUE, 0.2f}; /*Yaw手动速度环，输出为Nm*/
+volatile fp32 YAW_SPEED_PID[5] = {2.8f, 0.03f, 0, 22000.0f, 1800.0f}; /*Yaw手动速度环，输出电压指令，参考增益待实车整定*/
 volatile fp32 PITCH_ANGLE_PID[5] = {600.0f,0.2f,2.0f,6000.0f,1500.0f}; /*Pitch力矩模式手动角度环，输出为度/s*/
 volatile fp32 PITCH_SPEED_PID[5] = {-0.001f,-0.0001f,0.0f,16000.0f,0.0f}; /*Pitch力矩模式手动速度环，输出经力矩限幅*/
 
 volatile fp32 YAW_AI_ANGLE_PID[5] = {4.0f, 0, 0.1f, yaw_max_speed_dps, 0}; /*Yaw自瞄角度环，输出为度/s*/
-volatile fp32 YAW_AI_SPEED_PID[5] = {0.012f, 0.0001f, 0, ROBOT_YAW_MAX_TORQUE, 0.2f}; /*Yaw自瞄速度环，输出为Nm*/
+volatile fp32 YAW_AI_SPEED_PID[5] = {3.3f, 0.05f, 0, 24000.0f, 2000.0f}; /*Yaw自瞄速度环，输出电压指令，参考增益待实车整定*/
 volatile fp32 PITCH_AI_ANGLE_PID[5] = {   600.0f,  0.2f,   2.0f,  6000.0f,     1500.0f }; /*Pitch力矩模式自瞄角度环，输出为度/s*/
 volatile fp32 PITCH_AI_SPEED_PID[5] = {  -0.001f,  -0.0001f,  0.0f, 16000.0f,     0.0f }; /*Pitch力矩模式自瞄速度环，输出经力矩限幅*/
 
@@ -69,7 +69,7 @@ volatile fp32 PITCH_MIT_AI_ANGLE_PID[5] = {0.006f, 0, 0, 0.03f, 0}; /*Pitch MIT�
 
 volatile fp32 PITCH_FOLD_ANGLE_PID[5] = {0.0f,0.0f,0.0f,0.0f,0.0f}; /*折叠位置环预留参数，当前折叠由电机MIT位置环控制*/
 volatile fp32 PITCH_FOLD_SPEED_PID[5] = {0.0f,0.0f,0.0f,0.0f,0.0f}; /*折叠速度环预留参数，当前折叠由电机MIT位置环控制*/
-static const fp32 yaw_ff[6] = {0.1f, 1, yaw_max_speed_dps, 0, 1, 0}; /*Yaw视觉前馈的滤波、倍率、限幅及力矩参数*/
+static const fp32 yaw_ff[6] = {0.1f, 1, yaw_max_speed_dps, 0, 1, 0}; /*Yaw使用视觉速度前馈，输出由电压速度环计算*/
 
 static const fp32 pitch_ff[6] = {0.1f, 1, pitch_max_speed_dps / RAD_TO_DEG, 0, 1, 0}; /*Pitch视觉前馈的滤波、倍率、限幅及力矩参数*/
 
@@ -99,7 +99,7 @@ Gimbal_Control_t Gimbal_Control; /*云台电机、PID、目标和本周期运行
 
 extern FDCAN_HandleTypeDef hfdcan1;
 extern FDCAN_HandleTypeDef hfdcan3;
-static uint8_t enable_sent; /*Yaw和Pitch是否已发送使能*/
+static uint8_t enable_sent; /*Pitch是否已发送使能，Yaw使用零电压等待恢复*/
 static uint8_t previous_ai; /*上一周期是否自瞄，用于切换时同步目标*/
 static uint8_t service_divider; /*姿态发送分频计数，5个周期发送一次*/
 static uint16_t rearm_ticks; /*两轴恢复使能等待计数，每次2ms*/
@@ -323,7 +323,7 @@ uint8_t Gimbal_AutoFireReady(void)
                      isfinite(gimbal_motor[2].DM_ecd) &&
                      fabsf(gimbal_motor[2].DM_ecd/fold_ecd_to_rad -
                            (Gimbal_Control.fold_pose == 1u ? fold_extend_ecd : fold_close_ecd)) <= fold_done_error &&
-                     fabsf(gimbal_motor[2].DM_speed_rpm) <= fold_done_speed &&
+                     fabsf(gimbal_motor[2].DM_speed_rad_s) <= fold_done_speed &&
                      PC_data.frame_seq != fold_vision_seq &&
                      Gimbal_Control.aim_target_reachable && Main_Control.Gimbal_mode == Gimbal_AI &&
                      MainControl_IsOnline() && mpu_data.init_flag == 0u && gimbal_motor[0].init_flag == 0u &&
@@ -376,7 +376,7 @@ static uint8_t fold_can_run(const motor_measure_t *motor)
     return (uint8_t)(Main_Control.Control_type == Control_Mode && MainControl_IsOnline() &&
                      BTB_Message.init_flag == 0u && BTB_Message.HP_state != 0u &&
                      motor->init_flag == 0u && motor->ERR < 8u &&
-                     isfinite(motor->DM_ecd) && isfinite(motor->DM_speed_rpm) &&
+                     isfinite(motor->DM_ecd) && isfinite(motor->DM_speed_rad_s) &&
                      fold_lower_limit < fold_high_limit &&
                      fold_lower_limit*fold_ecd_to_rad >= P_MIN &&
                      fold_high_limit*fold_ecd_to_rad <= P_MAX &&
@@ -439,7 +439,7 @@ static void fold_check(const motor_measure_t *motor,fp32 ecd)
 
     target = Gimbal_Control.fold_pose == 1u ? fold_extend_ecd : fold_close_ecd;
     if(Gimbal_Control.fold_pose == 0u || fabsf(target-fold_target_ecd) > 0.01f ||
-       fabsf(target-ecd) > fold_done_error || fabsf(motor->DM_speed_rpm) > fold_done_speed)
+       fabsf(target-ecd) > fold_done_error || fabsf(motor->DM_speed_rad_s) > fold_done_speed)
     {
         fold_done_ticks = 0u;
         Gimbal_Control.fold_ready = 0u;
@@ -721,17 +721,17 @@ static uint8_t gimbal_can_run(const Gimbal_Data_t *frame)
                      isfinite(frame->yaw.DM_ecd) && isfinite(frame->pitch.DM_ecd));
 }
 
-/*失能两轴并清除自动动作，目标跟随当前姿态。*/
+/*Yaw输出清零、Pitch失能，清除动作并同步当前姿态*/
 static void gimbal_stop(const Gimbal_Data_t *frame)
 {
-    CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_YAW_TX_ID);
+    CAN_cmd_yaw(&hfdcan1, 0);
     CAN_cmd_dm_disable(&hfdcan3, CAN3_DM_PITCH_TX_ID);
     enable_sent = 0u;
     previous_ai = 0u;
     rearm_ticks = 0u;
     Gimbal_Control.active = 0u;
     Gimbal_Control.ai_active = 0u;
-    Gimbal_Control.yaw_torque = 0;
+    Gimbal_Control.yaw_voltage = 0;
     Gimbal_turnaround_active = 0u;
     Gimbal_reverse_flag = 0u;
     Gimbal_left_90_active = 0u;
@@ -742,13 +742,12 @@ static void gimbal_stop(const Gimbal_Data_t *frame)
                 isfinite(frame->pitch_feedback) ? frame->pitch_feedback : 0);
 }
 
-/*重发使能并保持零力矩 200 ms，返回是否已完成等待。*/
+/*Pitch重发使能，两轴保持零输出200ms后接受目标*/
 static uint8_t gimbal_rearm(const Gimbal_Data_t *frame)
 {
     if(enable_sent == 0u)
     {
         gimbal_target_reset(frame->yaw_feedback, frame->pitch_feedback);
-        CAN_cmd_dm_enable(&hfdcan1, CAN1_DM_YAW_TX_ID);
         CAN_cmd_dm_enable(&hfdcan3, CAN3_DM_PITCH_TX_ID);
         enable_sent = 1u;
         rearm_ticks = 0u;
@@ -759,10 +758,9 @@ static uint8_t gimbal_rearm(const Gimbal_Data_t *frame)
         gimbal_target_reset(frame->yaw_feedback, frame->pitch_feedback);
         if((rearm_ticks % 25u) == 0u)
         {
-            CAN_cmd_dm_enable(&hfdcan1, CAN1_DM_YAW_TX_ID);
             CAN_cmd_dm_enable(&hfdcan3, CAN3_DM_PITCH_TX_ID);
         }
-        CAN_cmd_dm_mit_current(&hfdcan1, CAN1_DM_YAW_TX_ID, 0);
+        CAN_cmd_yaw(&hfdcan1, 0);
         CAN_cmd_dm_mit_current(&hfdcan3, CAN3_DM_PITCH_TX_ID, 0);
         rearm_ticks++;
         return 0u;
@@ -896,24 +894,22 @@ static PC_Feedforward_t gimbal_feedforward(const Gimbal_Data_t *frame)
 
     PC_calculate_feedforward(&frame->vision, frame->ai, yaw_ff, pitch_ff, &ff);
     ff.yaw_velocity *= imu_yaw_sign;
-    ff.yaw_torque *= imu_yaw_sign;
     ff.pitch_velocity *= frame->calibration.imu_pitch_sign;
     ff.pitch_torque *= frame->calibration.imu_pitch_sign;
     return ff;
 }
 
-/*通过角度、速度串级 PID 计算限幅后的 Yaw 力矩。*/
+/*通过角度、速度串级PID计算GM6020的限幅电压指令*/
 static void yaw_pid_cal(const Gimbal_Data_t *frame, const PC_Feedforward_t *ff)
 {
-    fp32 torque; /*PID及前馈合成后的目标力矩，Nm*/
+    fp32 voltage; /*Yaw速度环输出的电压指令*/
 
     pid_type_def *yaw_angle = frame->ai ? &Gimbal_Control.yaw_ai_angle_pid : &Gimbal_Control.yaw_angle_pid; /*本周期使用的Yaw手动或自瞄角度环*/
     pid_type_def *yaw_speed = frame->ai ? &Gimbal_Control.yaw_ai_speed_pid : &Gimbal_Control.yaw_speed_pid; /*本周期使用的Yaw手动或自瞄速度环*/
     fp32 yaw_speed_set = PID_calc(yaw_angle, 0, Gimbal_Control.yaw_angle_error) + ff->yaw_velocity; /*叠加视觉前馈后的Yaw目标角速度，度/s*/
     yaw_speed_set = limit(yaw_speed_set, -yaw_max_speed_dps, yaw_max_speed_dps);
-    torque = PID_calc(yaw_speed, frame->imu.INS_gyro[0] * RAD_TO_DEG * imu_yaw_sign, yaw_speed_set);
-    torque = limit((torque + ff->yaw_torque) * yaw_output_sign, -ROBOT_YAW_MAX_TORQUE, ROBOT_YAW_MAX_TORQUE);
-    Gimbal_Control.yaw_torque = torque;
+    voltage = PID_calc(yaw_speed, frame->imu.INS_gyro[0] * RAD_TO_DEG * imu_yaw_sign, yaw_speed_set);
+    Gimbal_Control.yaw_voltage = limit(voltage * yaw_output_sign, -yaw_voltage_limit, yaw_voltage_limit);
 }
 
 /*计算Pitch MIT位置或位置、速度双环力矩，并限制机械边界外的输出*/
@@ -976,10 +972,10 @@ static void pitch_pid_cal(Gimbal_Data_t *frame, const PC_Feedforward_t *ff)
 #endif
 }
 
-/*发送 Yaw 力矩和 Pitch MIT 指令。*/
+/*发送Yaw电压和Pitch MIT指令*/
 static void gimbal_send(const Gimbal_Data_t *frame)
 {
-    CAN_cmd_dm_mit_current(&hfdcan1, CAN1_DM_YAW_TX_ID, Gimbal_Control.yaw_torque);
+    CAN_cmd_yaw(&hfdcan1, (int16_t)Gimbal_Control.yaw_voltage);
 #ifdef PITCH_MIT_MODE
     CAN_cmd_dm_mit(&hfdcan3, CAN3_DM_PITCH_TX_ID, frame->pitch_position, frame->pitch_velocity,
                    limit(PITCH_MIT_PARAM[0], 0, 500), limit(PITCH_MIT_PARAM[1], 0.05f, 5),

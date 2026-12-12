@@ -10,12 +10,13 @@ typedef struct TestUART {
     DMA_HandleTypeDef *hdmarx;
     uint32_t ReceptionType, RxXferSize, RxState, ErrorCode, gState;
 } UART_HandleTypeDef;
-extern USART_TypeDef test_uart2, test_uart4, test_uart8, test_uart10;
-extern UART_HandleTypeDef huart2, huart4, huart8, huart10;
+extern USART_TypeDef test_uart2, test_uart4, test_uart8, test_uart6, test_uart10;
+extern UART_HandleTypeDef huart2, huart4, huart8, huart6;
 extern DMA_HandleTypeDef hdma_usart2_rx;
 #define USART2 (&test_uart2)
 #define UART4 (&test_uart4)
 #define UART8 (&test_uart8)
+#define USART6 (&test_uart6)
 #define USART10 (&test_uart10)
 #define RESET 0u
 #define SET_BIT(r,b) ((r) |= (b))

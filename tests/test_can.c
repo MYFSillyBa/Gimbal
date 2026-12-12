@@ -50,7 +50,17 @@ int main(void)
     receive_dm(&hfdcan3,0x11,1,4000,8);
     CHECK(gimbal_motor[1].init_flag==1,"Yaw feedback is ignored on CAN3");
     receive_dm(&hfdcan1,0x11,1,4000,8);
-    CHECK(gimbal_motor[1].init_flag==0 && gimbal_motor[1].raw_ecd==4000,"Yaw remains on CAN1");
+    CHECK(gimbal_motor[1].init_flag==1,"retired DM Yaw feedback is ignored");
+    const uint8_t yaw_feedback[8]={0x0f,0xa0,0xff,0xc4,0xff,0x9c,60,0xff};
+    memcpy(payload,yaw_feedback,8);
+    header=(FDCAN_RxHeaderTypeDef){0x205,FDCAN_STANDARD_ID,FDCAN_DATA_FRAME,8};
+    pending=1; HAL_FDCAN_RxFifo0Callback(&hfdcan1,0);
+    CHECK(gimbal_motor[1].init_flag==0 && gimbal_motor[1].raw_ecd==4000 &&
+          gimbal_motor[1].speed_rpm==-60 && gimbal_motor[1].given_current==-100 &&
+          gimbal_motor[1].temperate==60 && gimbal_motor[1].ERR==0,
+          "CAN1 GM6020 ID 1 decodes DJI feedback and ignores reserved fault byte");
+    CHECK(fabsf(gimbal_motor[1].DM_ecd-4000.0f*6.283185307f/8192.0f)<1e-5f,
+          "GM6020 feedback preserves the radian coordinate used by calibration and chassis");
 
     motor_measure_t *fold=NULL;
     if(sizeof(gimbal_motor)/sizeof(gimbal_motor[0])>=3)fold=&gimbal_motor[2];
@@ -78,6 +88,15 @@ int main(void)
     }
 
     CAN_TX_init(&hTxHeader);
+    CAN_cmd_yaw(&hfdcan1,32000);
+    CHECK(tx_bus==FDCAN1 && tx_id==0x1ff && tx[0]==0x61 && tx[1]==0xa8,
+          "GM6020 ID1 positive voltage is clamped to 25000 in the first slot");
+    CHECK(tx[2]==0 && tx[3]==0 && tx[4]==0 && tx[5]==0 && tx[6]==0 && tx[7]==0,
+          "Yaw output leaves the other three slots zero");
+    CAN_cmd_yaw(&hfdcan1,-32000);
+    CHECK(tx[0]==0x9e && tx[1]==0x58,"GM6020 negative voltage is clamped to -25000");
+    CAN_cmd_yaw(&hfdcan1,0);
+    CHECK(tx[0]==0 && tx[1]==0,"GM6020 stop sends zero voltage");
     CAN_cmd_dm_enable(&hfdcan3,CAN3_DM_FOLD_TX_ID);
     CHECK(tx_bus==FDCAN3 && tx_id==3 && tx[7]==0xFC,"fold enable uses CAN3 ID 3");
     CAN_cmd_dm_disable(&hfdcan3,CAN3_DM_FOLD_TX_ID);
@@ -87,11 +106,23 @@ int main(void)
     CAN_cmd_dm_mit(&hfdcan3,CAN3_DM_FOLD_TX_ID,0,0,20,.5f,0);
     CHECK(tx_bus==FDCAN3 && tx_id==3,"existing MIT sender supports the folding motor on CAN3");
 
+    /* 拨弹改为 CAN1 上的 DM4310：反馈 Master ID 0x15，位置速度模式指令 0x105。 */
+    CHECK(shooter_motor[0].init_flag==1,"loader feedback starts offline");
+    receive_dm(&hfdcan1,0x15,5,7000,8);
+    CHECK(shooter_motor[0].init_flag==0 && shooter_motor[0].raw_ecd==7000 && shooter_motor[0].ID==5,
+          "CAN1 ID 5 feedback updates the DM4310 loader");
+    receive_dm(&hfdcan1,0x15,5,8000,4);
+    CHECK(shooter_motor[0].raw_ecd==7000,"short loader feedback is ignored");
     receive(0x201,6000,8);
-    CHECK(shooter_motor[0].flag_ecd==6000, "initial loader encoder is not mistaken for a wrap");
-    receive(0x201,8000,8); receive(0x201,100,8);
-    CHECK(shooter_motor[0].flag_ecd==8292, "loader position advances across encoder wrap");
     receive(0x201,8000,8);
-    CHECK(shooter_motor[0].flag_ecd==8000, "loader reverse wrap retains position");
+    CHECK(shooter_motor[0].raw_ecd==7000 && shooter_motor[0].ID==5,
+          "the retired M2006 frame cannot overwrite the DM4310 loader");
+
+    CAN_cmd_dm_pos_speed(&hfdcan1,CAN1_DM_LOADER_TX_ID,1.25f,2.5f);
+    float loader_position=0.0f, loader_speed=0.0f;
+    memcpy(&loader_position,tx,4); memcpy(&loader_speed,tx+4,4);
+    CHECK(tx_bus==FDCAN1 && tx_id==0x105,"loader position/speed frame uses 0x100+motor ID");
+    CHECK(fabsf(loader_position-1.25f)<1e-6f && fabsf(loader_speed-2.5f)<1e-6f,
+          "loader frame carries the output-shaft position and speed limit");
     printf("can: %u failure(s)\n",failures); return failures != 0;
 }

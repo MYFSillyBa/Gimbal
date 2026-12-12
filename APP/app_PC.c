@@ -47,7 +47,7 @@ static void pc_invalidate(void)
 static void pc_heart_beat(void *self)
 {
     PC_Data_t *pc = self;
-    taskENTER_CRITICAL(); /* 与 USART6 组帧互斥，避免心跳恰好清掉新收到的帧。 */
+    taskENTER_CRITICAL(); /* 与 UART8 组帧互斥，避免心跳恰好清掉新收到的帧。 */
     BSP_USART_PC_Service();
     if (pc->offline_cnt < pc->offline_max_cnt) {
         pc->offline_cnt++;

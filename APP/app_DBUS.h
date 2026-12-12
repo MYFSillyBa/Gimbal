@@ -10,7 +10,7 @@
 
 /* ----------------------- SBUS / DBUS Constants ---------------------------- */
 #define RC_FRAME_LENGTH         18u
-#define SBUS_RX_BUF_NUM         RC_FRAME_LENGTH
+#define SBUS_RX_BUF_NUM         (RC_FRAME_LENGTH * 2u) /* 每块 DMA 缓冲区的接收容量 */
 
 #define RC_CH_VALUE_MIN         ((int16_t)  364)
 #define RC_CH_VALUE_OFFSET      ((int16_t) 1024)
