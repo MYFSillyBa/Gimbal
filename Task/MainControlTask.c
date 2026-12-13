@@ -20,8 +20,10 @@ static const int16_t REMOTE_FIRE_RELEASE = (-300); /* VT03 拨轮不低于此原
 /* 以下四个阈值沿用老工程 Vela_Gimbal 的 DBUS 映射。 */
 static const int16_t CH4_UP_THRESHOLD = (-580); /* DBUS 拨轮上拨，用于切换自瞄。 */
 static const int16_t CH4_DOWN_THRESHOLD = 580; /* DBUS 拨轮下拨，用于开火。 */
+static const int16_t RC_RESET_CH4_UP_THRESHOLD = -650; /*上赛季底盘复位组合的拨轮上拨阈值*/
 
 /*固定参数与运行状态*/
+enum { MANUAL_RESET_HOLD_TICKS = 50 }; /*底盘复位请求保持100ms，每周期2ms*/
 
 /* 2 ms 周期下，VT03、键鼠、DBUS分别长按500、150、200 ms后转连发。 */
 Main_Control_t Main_Control; /* 各控制任务共享的模式和开火请求。 */
@@ -47,6 +49,8 @@ static volatile uint8_t remote_turnaround_request; /* 待云台取走的一次�
 static uint8_t protection_flag; /* DBUS 底盘档位先回中档，才允许进入不跟随或小陀螺。 */
 static uint8_t gimbal_ai_flag; /* DBUS 拨轮上拨切换的自瞄状态。 */
 static uint8_t ch4_up_release; /* DBUS 拨轮上拨已松开，允许下一次上升沿触发。 */
+static uint8_t reset_combo_release = 1u; /*复位组合已经释放，允许下一次触发*/
+static uint16_t reset_hold_ticks; /*底盘复位请求剩余保持周期数*/
 
 static uint8_t button_pressed(uint8_t pressed, uint8_t *released);
 
@@ -72,6 +76,7 @@ static void keyboard_fire(const RC_ctrl_t *rc);
 static void keyboard_control(const RC_ctrl_t *rc);
 
 static void select_control_input(const RC_ctrl_t *dbus);
+static void update_reset_request(const RC_ctrl_t *dbus);
 static uint8_t ch4_up_toggle(const RC_ctrl_t *rc);
 static void rc_control(const RC_ctrl_t *rc);
 static void update_control(void);
@@ -436,10 +441,34 @@ static void select_control_input(const RC_ctrl_t *dbus)
     }
 }
 
+/*沿用上赛季组合：DBUS两开关下档、拨轮上拨，向底盘发送一次100ms复位请求*/
+static void update_reset_request(const RC_ctrl_t *dbus)
+{
+    BTB_Message.reset_state = false;
+    if(dbus->init_flag != 0u)
+    {
+        reset_combo_release = 1u;
+        reset_hold_ticks = 0u;
+        return;
+    }
+    if(button_pressed((uint8_t)(switch_is_down(dbus->s[0]) && switch_is_down(dbus->s[1]) &&
+                                dbus->ch[4] <= RC_RESET_CH4_UP_THRESHOLD), &reset_combo_release) &&
+       reset_hold_ticks == 0u)
+        reset_hold_ticks = MANUAL_RESET_HOLD_TICKS;
+    if(reset_hold_ticks != 0u)
+    {
+        BTB_Message.reset_state = true;
+        reset_hold_ticks--;
+    }
+}
+
 /* 处理输入源切换及对应输入，并发布本周期控制状态。 */
 static void update_control(void)
 {
-    select_control_input(get_remote_control_point());
+    const RC_ctrl_t *dbus = get_remote_control_point(); /*本周期DBUS输入*/
+
+    update_reset_request(dbus);
+    select_control_input(dbus);
 
     if(Main_Control.Control_type != Control_Mode)
     {
