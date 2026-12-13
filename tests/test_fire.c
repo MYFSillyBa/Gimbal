@@ -11,6 +11,7 @@
 
 static unsigned failures; /*完整发射链路的失败数*/
 static uint32_t tick; /*模拟控制周期时刻，ms*/
+static fp32 loader_read_position; /*模拟完整位置寄存器查询应答*/
 static unsigned home_starts; /*实际进入回零运动的次数*/
 static int16_t right_command, left_command; /*捕获的摩擦轮电流指令*/
 motor_measure_t shooter_motor[3]; /*模拟三台发射电机反馈*/
@@ -26,6 +27,8 @@ void vTaskDelayUntil(TickType_t *t,TickType_t n) {}
 void BSP_USART_DBUS_Init(uint32_t *a,uint32_t *b,uint32_t n) {}
 void BSP_USART_VT03_Init(uint32_t *a,uint32_t *b,uint32_t n) {}
 void Vofa_Send4Float(float a,float b,float c,float d) {}
+void CAN_read_loader_position(void) { loader_read_position=shooter_motor[0].DM_ecd; }
+uint8_t CAN_get_loader_position(fp32 *position) { *position=loader_read_position; return 1u; }
 uint8_t BTB_RefereeIsValid(void) { return 0u; }
 uint8_t Gimbal_AutoFireReady(void) { return 0u; }
 uint8_t PC_target_available(void) { return 0u; }
@@ -46,7 +49,7 @@ void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id)
 }
 void CAN_cmd_dm_pos_speed(FDCAN_HandleTypeDef *h,uint32_t id,float p,float v)
 {
-    CHECK(h==&hfdcan1 && id==0x105u && v>0.0f,"loader position target uses CAN1 and a positive speed limit");
+    CHECK(h==&hfdcan1 && id==0x105u && v>=0.0f,"loader position target uses CAN1 and a nonnegative speed limit");
     if(loader_home.state==LOADER_HOME_MOVE || loader_home.state==LOADER_HOME_HOLD)
     {
         CHECK(fabsf(p-loader_home.target_rad)<0.0001f,"homing exclusively owns the transmitted position target");
@@ -133,8 +136,8 @@ int main(void)
     drive(700,RC_SW_UP,RC_SW_MID,RC_FIRE_HOLD_COUNT);
     CHECK(Shooter_Control.loader_velocity_rad_s*SHOOTER_LOADER_DIRECTION>0.0f,"held dial continues normal feeding");
     drive(0,RC_SW_UP,RC_SW_MID,1);
-    CHECK(Main_Control.Shoot_mode==Shoot_Fric_On && Shooter_Control.loader_velocity_rad_s==0.0f,
-          "release stops continuous feeding while keeping friction enabled");
+    CHECK(Main_Control.Shoot_mode==Shoot_Fric_On && shooter_state.reverse_ticks==0u,
+          "release completes the current tooth while keeping friction enabled");
     start=Shooter_Control.loader_target_rad;
     drive(0,RC_SW_UP,RC_SW_MID,500);
     CHECK(home_starts==1u && fabsf(Shooter_Control.loader_position_rad-start)<0.001f,
@@ -147,22 +150,22 @@ int main(void)
     drive(0,RC_SW_MID,RC_SW_MID,80);
     drive(0,RC_SW_UP,RC_SW_DOWN,80);
     drive(0,RC_SW_UP,RC_SW_MID,1000);
-    CHECK(home_starts==1u && Shooter_Control.loader_home_done,"idle mode changes and safety recovery never rehome");
-    CHECK(shooter_motor[0].ERR==1u,"idle recovery enables loader without homing");
+    CHECK(home_starts==2u && Shooter_Control.loader_home_done,"each safety recovery homes exactly once");
+    CHECK(shooter_motor[0].ERR==1u,"safety recovery enables loader and completes alignment");
     drive(700,RC_SW_UP,RC_SW_MID,RC_FIRE_HOLD_COUNT);
     drive(700,RC_SW_UP,RC_SW_DOWN,80);
     CHECK(!Shooter_Control.loader_busy && right_command==0 && left_command==0,"safety interrupts continuous feeding");
     drive(0,RC_SW_UP,RC_SW_MID,500);
-    CHECK(home_starts==1u && !Shooter_Control.loader_busy,"safety recovery has no pending homing or firing request");
+    CHECK(home_starts==3u && !Shooter_Control.loader_busy && Shooter_Control.loader_home_done,"next safety recovery also completes one alignment");
 
     /*真实DBUS拨轮保持开火跨过安全档，退出安全也必须保持静止*/
     drive(700,RC_SW_UP,RC_SW_MID,RC_FIRE_HOLD_COUNT+100u);
     drive(700,RC_SW_UP,RC_SW_DOWN,1);
-    start=Shooter_Control.loader_position_rad;
+    start=roundf(Shooter_Control.loader_position_rad/SHOOTER_LOADER_SLOT_RAD)*SHOOTER_LOADER_SLOT_RAD;
     drive(700,RC_SW_UP,RC_SW_MID,RC_FIRE_HOLD_COUNT+500u);
     CHECK(!Shooter_Control.loader_busy && Shooter_Control.loader_velocity_rad_s==0.0f &&
           fabsf(Shooter_Control.loader_position_rad-start)<0.001f,
-          "raw DBUS dial held across safety does not restart single or continuous feeding");
+          "raw DBUS dial held across safety only aligns once and does not resume feeding");
     drive(0,RC_SW_UP,RC_SW_MID,10);
     drive(700,RC_SW_UP,RC_SW_MID,1);
     goal=start+SHOOTER_LOADER_DIRECTION*SHOOTER_LOADER_SLOT_RAD;
@@ -171,6 +174,18 @@ int main(void)
     drive(0,RC_SW_UP,RC_SW_MID,500);
     CHECK(!Shooter_Control.loader_busy && fabsf(Shooter_Control.loader_position_rad-goal)<0.001f,
           "fresh single after safety completes and remains still");
+
+    /*真实DBUS快拨三次，前一齿没完成也应累计下一齿*/
+    start=Shooter_Control.loader_target_rad;
+    for(unsigned i=0u;i<3u;i++) /*快速短拨序号*/
+    {
+        drive(700,RC_SW_UP,RC_SW_MID,7);
+        drive(0,RC_SW_UP,RC_SW_MID,7);
+    }
+    goal=start+3.0f*SHOOTER_LOADER_DIRECTION*SHOOTER_LOADER_SLOT_RAD;
+    drive(0,RC_SW_UP,RC_SW_MID,500);
+    CHECK(!Shooter_Control.loader_busy && fabsf(Shooter_Control.loader_position_rad-goal)<0.001f,
+          "three rapid raw DBUS presses execute all three teeth without busy-time loss");
 
     shooter_motor[0].init_flag=1u;
     drive(700,RC_SW_UP,RC_SW_MID,10);

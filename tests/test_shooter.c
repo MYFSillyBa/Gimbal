@@ -8,8 +8,13 @@ static uint32_t tick;
 static int16_t left_command, right_command;
 static float loader_target, loader_speed_limit;
 static unsigned loader_enable, loader_disable;
+static unsigned loader_positions_sent; /*实际发送的位置速度报文数*/
 static uint8_t remote_online=1, referee_online=1, auto_ready=1;
 static uint8_t follow_target=1u; /*模拟电机能否跟随位置目标*/
+static uint8_t wrapped_feedback; /*模拟电机保留完整位置，但普通反馈按25rad回绕*/
+static fp32 real_position; /*电机内部完整位置，STM32复位时仍保留，rad*/
+static fp32 read_position; /*电机寄存器查询返回的位置，rad*/
+static uint8_t read_ready; /*完整位置应答已经到达*/
 static uint8_t command_valid; /*已收到位置指令*/
 motor_measure_t shooter_motor[3];
 Main_Control_t Main_Control;
@@ -29,7 +34,8 @@ void CAN_cmd_dm_pos_speed(FDCAN_HandleTypeDef *h,uint32_t id,float p,float v)
 {
     (void)h;
     if (id != CAN1_DM_LOADER_TX_ID) { printf("FAIL: loader frame id %u\n",(unsigned)id); failures++; }
-    CHECK(h==&hfdcan1 && v>0.0f,"position command stays on CAN1 with a positive speed limit");
+    CHECK(h==&hfdcan1 && v>=0.0f,"position command uses CAN1 and a nonnegative speed limit");
+    loader_positions_sent++;
     loader_target=p; loader_speed_limit=v; command_valid=1u;
 }
 void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id)
@@ -39,6 +45,18 @@ void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id)
 void CAN_cmd_friction(FDCAN_HandleTypeDef *h,int16_t r,int16_t l)
 { (void)h; right_command=r; left_command=l; }
 void Vofa_Send4Float(float a,float b,float c,float d) {}
+void CAN_read_loader_position(void)
+{
+    read_position=wrapped_feedback?real_position:shooter_motor[0].DM_ecd;
+    read_ready=1u;
+}
+uint8_t CAN_get_loader_position(fp32 *position)
+{
+    if(!read_ready)
+        return 0u;
+    *position=read_position;
+    return 1u;
+}
 /*按发送的速度上限模拟输出轴，堵转时位置保持不动*/
 static void step_n(unsigned n)
 {
@@ -47,8 +65,15 @@ static void step_n(unsigned n)
         float delta=0.0f; /*本周期实际输出轴位移，rad*/
         if(follow_target && command_valid && shooter_motor[0].ERR==1u)
             delta=fmaxf(-loader_speed_limit*0.002f,
-                        fminf(loader_speed_limit*0.002f,loader_target-shooter_motor[0].DM_ecd));
-        shooter_motor[0].DM_ecd+=delta;
+                        fminf(loader_speed_limit*0.002f,loader_target-
+                              (wrapped_feedback?real_position:shooter_motor[0].DM_ecd)));
+        if(wrapped_feedback)
+        {
+            real_position+=delta;
+            shooter_motor[0].DM_ecd=real_position-floorf((real_position+12.5f)/25.0f)*25.0f;
+        }
+        else
+            shooter_motor[0].DM_ecd+=delta;
         shooter_motor[0].DM_speed_rad_s=delta/0.002f;
         tick+=2u;
         Shooter_Step();
@@ -61,6 +86,7 @@ static void prepare_loader_run(void)
     memset(&Main_Control,0,sizeof(Main_Control));
     memset(&BTB_Message,0,sizeof(BTB_Message));
     memset(shooter_motor,0,sizeof(shooter_motor));
+    wrapped_feedback=0u;
     remote_online=1u;
     referee_online=0u;
     shooter_test=1u;
@@ -139,13 +165,13 @@ static void test_loader_stop_edges(void)
     CHECK(!shooter_state.one_active && shooter_state.reverse_ticks==0u,
           "security clears both single and reverse actions");
     shooter_motor[0].DM_ecd=0.7f; /*失能期间人为移动机构的位置*/
-    stopped=0.7f;
+    stopped=SHOOTER_LOADER_SLOT_RAD;
     Main_Control.Control_type=Control_Mode;
     Main_Control.single_shot_seq++;
     Main_Control.Shoot_mode=Shoot_One; /*模拟未松拨轮时主控恢复产生的首周期单发*/
-    step_n(1);
-    CHECK(!Shooter_Control.loader_busy && fabsf(loader_target-stopped)<0.0001f,
-          "re-enable consumes the stale first request and synchronizes current position");
+    step_n(2); /*使能后等待下一帧反馈，再开始回正*/
+    CHECK(!Shooter_Control.loader_busy && Shooter_Control.loader_home_active && fabsf(loader_target-stopped)<0.0001f,
+          "safety recovery consumes the stale request and starts tooth alignment");
     Main_Control.Shoot_mode=Shoot_Fric_On;
     step_n(199);
     Main_Control.Shoot_mode=Shoot_Keep;
@@ -153,7 +179,7 @@ static void test_loader_stop_edges(void)
     step_n(600);
     CHECK(!Shooter_Control.loader_busy && Shooter_Control.loader_velocity_rad_s==0.0f &&
           fabsf(Shooter_Control.loader_position_rad-stopped)<0.0001f,
-          "holding the dial through safety cannot resume old continuous feeding");
+          "holding the dial through safety cannot feed after its alignment");
     Main_Control.Shoot_mode=Shoot_Fric_On;
     step_n(1);
     Main_Control.single_shot_seq++;
@@ -178,6 +204,279 @@ static void test_loader_stop_edges(void)
           "idle captures the target once instead of chasing feedback noise each tick");
 }
 
+/*只覆盖本次关闭发射、空闲零速、单发实际位置进展的修复*/
+static void test_loader_off_and_single(void)
+{
+    unsigned positions_before; /*关闭发射前的位置报文数量*/
+    unsigned enables_before; /*关闭发射前的使能报文数量*/
+    unsigned disables_before; /*关闭发射前的失能报文数量*/
+    unsigned reverses; /*单发移动或到位期间发生的错误退让次数*/
+    float goal; /*单发固定的一齿终点，rad*/
+    float stopped; /*停止后用于核对慢退的位置，rad*/
+
+    /*复现用户截图：软件已停发、连续位置56.596、原始6.597、旧目标48.403*/
+    prepare_loader_run();
+    shooter_motor[0].DM_ecd=6.597f;
+    step_n(1);
+    Shooter_Control.loader_position_rad=56.596f;
+    Shooter_Control.loader_target_rad=48.403f;
+    Main_Control.Shoot_mode=Shoot_Stop;
+    positions_before=loader_positions_sent;
+    enables_before=loader_enable;
+    disables_before=loader_disable;
+    step_n(1000);
+    CHECK(loader_disable>disables_before && !loader_home.enabled,
+          "Shoot_Stop actively disables the loader even if software velocity was already zero");
+    CHECK(loader_positions_sent==positions_before && loader_enable==enables_before,
+          "closed firing mode never sends another position target or auto-enables");
+
+    /*开着摩擦轮但没有拨弹动作时，发送的速度上限应为零*/
+    prepare_loader_run();
+    Shooter_Control.loader_target_rad=-2.0f;
+    stopped=shooter_motor[0].DM_ecd;
+    step_n(1);
+    CHECK(loader_speed_limit==0.0f,"idle does not replace zero with a 0.2rad/s speed limit");
+    follow_target=1u;
+    step_n(1000);
+    CHECK(fabsf(Shooter_Control.loader_position_rad-stopped)<0.0001f,
+          "idle cannot slowly chase a distant leftover target");
+
+    /*到位后即便速度反馈有0.23rad/s的量化或噪声，也不能反复退让*/
+    prepare_loader_run();
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    goal=Shooter_Control.loader_target_rad;
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    shooter_motor[0].DM_ecd=goal;
+    shooter_motor[0].DM_speed_rad_s=0.23004f;
+    reverses=0u;
+    for(unsigned i=0u;i<700u;i++) /*覆盖单发确认及原700ms卡弹触发时刻*/
+    {
+        tick+=2u;
+        Shooter_Step();
+        if(shooter_state.reverse_ticks!=0u)
+            reverses++;
+    }
+    CHECK(!shooter_state.one_active && !Shooter_Control.loader_busy && reverses==0u,
+          "position arrival finishes single without a false five-tooth retreat");
+    CHECK(loader_speed_limit==0.0f,"completed single sends zero speed limit while idle");
+
+    /*单发只要持续向终点移动，即使低于连发速度阈值也不属于卡弹*/
+    prepare_loader_run();
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    reverses=0u;
+    for(unsigned i=0u;i<1000u;i++) /*以0.1rad/s缓慢但持续移动2s*/
+    {
+        shooter_motor[0].DM_ecd-=0.0002f;
+        shooter_motor[0].DM_speed_rad_s=-0.1f;
+        tick+=2u;
+        Shooter_Step();
+        if(shooter_state.reverse_ticks!=0u)
+            reverses++;
+    }
+    CHECK(shooter_state.one_active && reverses==0u,
+          "a slowly progressing single is not treated as a stationary jam");
+    /*停止进展后，原卡弹退让功能仍然存在*/
+    shooter_motor[0].DM_speed_rad_s=0.0f;
+    step_n(260);
+    CHECK(shooter_state.reverse_ticks!=0u,
+          "a single with no position progress for500ms still triggers jam relief");
+
+    /*关闭发射时，上电回零也不应偷偷使能；打开后继续原回零流程*/
+    prepare_loader_run();
+    Main_Control.Shoot_mode=Shoot_Stop;
+    Shooter_Init();
+    enables_before=loader_enable;
+    step_n(1000);
+    CHECK(loader_enable==enables_before && Shooter_Control.loader_home_done==0u,
+          "startup with firing closed cannot enable or move the loader");
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    follow_target=1u;
+    step_n(1000);
+    CHECK(Shooter_Control.loader_home_done && Shooter_Control.fault==0u,
+          "opening fire mode allows the existing startup homing to finish");
+}
+
+/*本次仅验证单发齿距、连发补齿和每次退安全回正*/
+static void test_tooth_and_rehome(void)
+{
+    float goal; /*本次整齿目标，rad*/
+    float previous; /*上一齿的目标，rad*/
+    unsigned enables_before; /*回正完成后的使能次数*/
+
+    prepare_loader_run();
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    goal=Shooter_Control.loader_target_rad;
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    shooter_motor[0].DM_ecd=goal+0.04f; /*还差约2.3度，不能提前结束*/
+    step_n(40);
+    CHECK(shooter_state.one_active && loader_speed_limit>0.0f,
+          "single still drives when it is 0.04rad short of one tooth");
+    shooter_motor[0].DM_ecd=goal+0.002f;
+    step_n(30);
+    CHECK(!shooter_state.one_active,"single finishes within the tightened position tolerance");
+    previous=goal;
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    CHECK(fabsf(loader_target-previous-SHOOTER_LOADER_DIRECTION*SHOOTER_LOADER_SLOT_RAD)<0.0001f,
+          "next tooth accumulates from the previous target without losing the residual angle");
+
+    prepare_loader_run();
+    shooter_motor[0].DM_ecd=1.26f;
+    Main_Control.Shoot_mode=Shoot_Keep;
+    step_n(1);
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    step_n(1);
+    goal=2.0f*SHOOTER_LOADER_SLOT_RAD;
+    CHECK(shooter_state.one_active && fabsf(loader_target-goal)<0.0001f && shooter_state.reverse_ticks==0u,
+          "continuous release completes the current tooth in the feeding direction");
+    follow_target=1u;
+    step_n(400);
+    CHECK(!Shooter_Control.loader_busy && fabsf(Shooter_Control.loader_position_rad-goal)<=SHOOTER_ONE_TOL_RAD &&
+          !Shooter_Control.loader_home_active && loader_speed_limit==0.0f,
+          "completion stops within tooth tolerance without a separate rehome");
+
+    prepare_loader_run();
+    Main_Control.Control_type=Security_Mode;
+    Main_Control.Shoot_mode=Shoot_Stop;
+    shooter_motor[0].DM_ecd=0.21f;
+    step_n(1);
+    Main_Control.Control_type=Control_Mode;
+    step_n(2); /*使能反馈确认后才下发回正位置*/
+    CHECK(Shooter_Control.loader_home_active && !Shooter_Control.loader_home_done &&
+          fabsf(loader_target)<0.0001f,
+          "exiting safety aligns to the nearest tooth even when firing remains closed");
+    follow_target=1u;
+    step_n(300);
+    CHECK(Shooter_Control.loader_home_done && !Shooter_Control.loader_home_active && !loader_home.enabled,
+          "alignment finishes and disables again when firing is closed");
+    enables_before=loader_enable;
+    step_n(500);
+    CHECK(loader_enable==enables_before,"staying out of safety does not repeatedly rehome");
+    Main_Control.Control_type=Security_Mode;
+    step_n(1);
+    shooter_motor[0].DM_ecd=0.7f;
+    step_n(1);
+    Main_Control.Control_type=Control_Mode;
+    step_n(2); /*使能反馈确认后才下发回正位置*/
+    CHECK(Shooter_Control.loader_home_active && fabsf(loader_target-SHOOTER_LOADER_SLOT_RAD)<0.0001f,
+          "the next safety exit also chooses the nearest tooth");
+    step_n(300);
+    CHECK(Shooter_Control.loader_home_done && !loader_home.enabled,"second alignment also completes and stops");
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    step_n(50);
+    CHECK(!Shooter_Control.loader_home_active && Shooter_Control.loader_home_done,
+          "ordinary firing-mode changes do not request another alignment");
+}
+
+/*快速短拨应累计目标，每个齿到位后直接结束，不额外等待50ms*/
+static void test_rapid_single(void)
+{
+    float goal; /*累计后的目标位置，rad*/
+    float heat_before; /*本轮快速单发前的热量*/
+
+    prepare_loader_run();
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    step_n(1);
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    step_n(1);
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    goal=3.0f*SHOOTER_LOADER_DIRECTION*SHOOTER_LOADER_SLOT_RAD;
+    CHECK(fabsf(loader_target-goal)<0.0001f && shooter_state.one_active,
+          "three rapid presses accumulate exactly three teeth while the loader is still busy");
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    heat_before=Shooter_Control.heat;
+    follow_target=1u;
+    step_n(400);
+    CHECK(!Shooter_Control.loader_busy && fabsf(Shooter_Control.loader_position_rad-goal)<0.0001f,
+          "rapid presses complete their full accumulated travel");
+    CHECK(fabsf(Shooter_Control.heat-heat_before-30.0f)<0.01f,
+          "three accepted teeth contribute heat exactly three times");
+
+    prepare_loader_run();
+    Main_Control.single_shot_seq+=3u;
+    Main_Control.Shoot_mode=Shoot_Fric_On; /*三个触发序号在一次发射任务快照中收到*/
+    step_n(1);
+    CHECK(fabsf(loader_target-goal)<0.0001f,"multiple recorded triggers between steps are all preserved");
+    follow_target=1u;
+    step_n(400);
+    CHECK(fabsf(Shooter_Control.heat-30.0f)<0.01f,"batched trigger history has matching heat accounting");
+
+    prepare_loader_run();
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    goal=loader_target;
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    shooter_motor[0].DM_ecd=goal;
+    step_n(1);
+    CHECK(!shooter_state.one_active && loader_speed_limit==0.0f,
+          "single finishes in the first arrived cycle without the old50ms delay");
+    Main_Control.single_shot_seq++;
+    Main_Control.Shoot_mode=Shoot_One;
+    step_n(1);
+    CHECK(fabsf(loader_target-goal-SHOOTER_LOADER_DIRECTION*SHOOTER_LOADER_SLOT_RAD)<0.0001f,
+          "the very next press can immediately request another full tooth");
+    Main_Control.Shoot_mode=Shoot_Stop;
+    step_n(1);
+    CHECK(!Shooter_Control.loader_busy && !loader_home.enabled,
+          "closing firing still cancels accumulated singles immediately");
+}
+
+/*模拟只烧录STM32，电机未断电并保留多圈位置和旧目标*/
+static void test_warm_restart(void)
+{
+    const fp32 start=56.596f; /*电机内部保留的位置，普通反馈只有6.596rad*/
+    fp32 maximum_travel=0.0f; /*软件重启至回正结束的最大偏移，rad*/
+    fp32 goal; /*最近齿位的完整坐标，rad*/
+
+    prepare_loader_run();
+    wrapped_feedback=1u;
+    real_position=start;
+    shooter_motor[0].DM_ecd=start-50.0f;
+    shooter_motor[0].ERR=1u;
+    loader_target=start+10.0f; /*复位前驱动器还记着的旧位置指令*/
+    loader_speed_limit=10.0f;
+    command_valid=1u;
+    follow_target=1u;
+    Main_Control.Control_type=Security_Mode;
+    Main_Control.Shoot_mode=Shoot_Stop;
+    Shooter_Init();
+    step_n(100);
+    CHECK(fabsf(real_position-start)<0.001f && !command_valid,
+          "MCU restart cancels the motor retained target before alignment");
+    Main_Control.Control_type=Control_Mode;
+    for(unsigned i=0u;i<1500u;i++) /*等待启动位置同步和回正完成*/
+    {
+        step_n(1);
+        maximum_travel=fmaxf(maximum_travel,fabsf(real_position-start));
+    }
+    goal=roundf(start/SHOOTER_LOADER_SLOT_RAD)*SHOOTER_LOADER_SLOT_RAD;
+    CHECK(Shooter_Control.loader_home_done && Shooter_Control.fault==0u,
+          "warm restart can finish alignment without cycling motor power");
+    CHECK(maximum_travel<=SHOOTER_LOADER_SLOT_RAD*0.5f+0.001f,
+          "warm alignment never returns through several retained turns");
+    CHECK(fabsf(real_position-goal)<0.001f && fabsf(Shooter_Control.loader_position_rad-real_position)<0.001f,
+          "motor and software use the same complete position after restart");
+    CHECK(!loader_home.enabled,"closed fire mode disables again after warm alignment");
+    wrapped_feedback=0u;
+}
+
 int main(void)
 {
     float start; /*本轮拨弹起点，rad*/
@@ -197,8 +496,8 @@ int main(void)
     CHECK(loader_enable==0u,"reference boot waits one second before enabling");
     step_n(500);
     CHECK(loader_enable>0u && Shooter_Control.loader_home_done,"boot homing finishes");
-    CHECK(fabsf(Shooter_Control.loader_target_rad-SHOOTER_LOADER_SLOT_RAD)<0.001f,
-          "reference homing chooses the next positive tooth, not the nearest tooth");
+    CHECK(fabsf(Shooter_Control.loader_target_rad)<0.001f,
+          "startup alignment chooses the nearest tooth");
 
     /*单发固定一齿，摩擦轮掉速和经过500ms都不能提前结束*/
     start=Shooter_Control.loader_position_rad;
@@ -223,15 +522,15 @@ int main(void)
     CHECK(Shooter_Control.loader_home_done && !Shooter_Control.loader_home_active,
           "single completion never starts another homing cycle");
 
-    /*模式脉冲重复停留不应重复发弹；忙时到来的请求不排队*/
+    /*模式重复停留不重复发弹，忙时新触发累计下一齿*/
     Main_Control.single_shot_seq++;
     Main_Control.Shoot_mode=Shoot_One;
     start=Shooter_Control.loader_position_rad;
     step_n(1);
     Main_Control.single_shot_seq++;
     step_n(400);
-    CHECK(fabsf(Shooter_Control.loader_position_rad-start-SHOOTER_LOADER_DIRECTION*SHOOTER_LOADER_SLOT_RAD)<0.001f,
-          "held Shoot_One and a busy-time request do not create extra teeth");
+    CHECK(fabsf(Shooter_Control.loader_position_rad-start-2.0f*SHOOTER_LOADER_DIRECTION*SHOOTER_LOADER_SLOT_RAD)<0.001f,
+          "a busy-time new trigger adds one tooth while a held mode adds none");
     Main_Control.Shoot_mode=Shoot_Fric_On;
     step_n(1);
 
@@ -279,7 +578,10 @@ int main(void)
     CHECK(reversals>=4u && Shooter_Control.fault==0u,"reference jam recovery keeps retrying without a new three-retry lock");
     Main_Control.Shoot_mode=Shoot_Fric_On;
     step_n(1);
-    CHECK(!Shooter_Control.loader_busy && Shooter_Control.loader_velocity_rad_s==0.0f,"release cancels reverse recovery");
+    CHECK(shooter_state.reverse_ticks==0u,"release cancels reverse before finishing the current tooth");
+    follow_target=1u;
+    step_n(300);
+    follow_target=0u;
 
     /*单发卡弹退让后仍回到同一个一齿终点*/
     Main_Control.single_shot_seq++;
@@ -319,7 +621,7 @@ int main(void)
     Main_Control.Shoot_mode=Shoot_Fric_On;
     step_n(500);
     CHECK(loader_enable>enables_before && Shooter_Control.loader_home_done && !Shooter_Control.loader_home_active,
-          "security recovery re-enables without homing again");
+          "security recovery completes one tooth alignment");
     Main_Control.Shoot_mode=Shoot_Stop;
     shooter_motor[1].speed_rpm=-6500;
     shooter_motor[2].speed_rpm=6500;
@@ -340,6 +642,10 @@ int main(void)
     step_n(500);
     CHECK(loader_enable==enables_before && Shooter_Control.fault==4u,"mode changes do not restart failed homing");
     test_loader_stop_edges();
+    test_loader_off_and_single();
+    test_tooth_and_rehome();
+    test_rapid_single();
+    test_warm_restart();
     printf("shooter: %u failure(s)\n",failures);
     return failures!=0u;
 }
