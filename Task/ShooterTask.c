@@ -31,7 +31,7 @@ enum
     SHOOTER_HOME_HOLD_TICKS = 150u,        // 参考回零后保持时间，300 ms
     SHOOTER_HOME_TOOTH_COUNT = 12u,        // 拨弹盘一圈12齿
 };
-static const fp32 SHOOTER_FRIC_RPM = 6000.0f;              // 摩擦轮转速（rpm）
+static const fp32 SHOOTER_FRIC_RPM = 6400.0f;              // 摩擦轮转速（rpm）
 static const fp32 SHOOTER_FRIC_RPM_MIN = 5900.0f;          // 摩擦轮目标转速下限（rpm）
 static const fp32 SHOOTER_FRIC_RPM_MAX = 6650.0f;          // 摩擦轮目标转速上限（rpm）
 static const fp32 bullet_speed = 23.0f; // 目标弹速（m/s）
@@ -45,6 +45,7 @@ static const fp32 speed_k_gain = 0.18f; // 模型斜率学习系数
 static const fp32 speed_b_gain = 0.25f; // 模型偏置学习系数
 static const fp32 speed_deadband = 0.15f;    // 弹速误差死区（m/s）
 static const fp32 SHOOTER_DROP_DETECT_GAIN = 0.99375f; // 摩擦轮达速判定比例
+static const int16_t SHOOTER_DROP_DETECT_RPM = 6120; // 单发掉速阈值，任一摩擦轮转速绝对值低于此值即判定掉速，rpm
 static const fp32 SHOOTER_HEAT_RESERVED = 23.0f;       // 预留热量余量
 static const fp32 SHOOTER_KEEP_MAX_FREQ = 24.0f;       // 连发频率上限（发/s）
 static const fp32 Fire_PID[5] = {8.0f, 0.0f, 0.0f, 16000.0f, 2000.0f};   // 摩擦轮速度环
@@ -109,7 +110,7 @@ typedef struct
     uint8_t enabled; // 遥控、回路在线和故障状态允许拨弹
     uint8_t heat_can_fire; // 当前热量允许拨弹
     uint8_t auto_permitted; // 自瞄状态允许拨弹
-    uint8_t one_fric_ready; // 摩擦轮瞬时达速标志，仅用于反馈显示
+    uint8_t one_fric_ready; // 摩擦轮瞬时达速标志，用于反馈显示
     fp32 loader_position_rad; // 解卷绕后的拨弹输出轴连续位置，rad
     fp32 fric_target; // 本周期摩擦轮目标转速绝对值（rpm）
 } shooter_frame_t;
@@ -120,6 +121,9 @@ static struct
     ShootMode_e last_mode; // 上周期发射模式，识别单发脉冲
     uint8_t one_active; // 累计单发或连发补齿正在执行
     uint8_t keep_finish; // 连发松手补齿，到位且停稳后结束
+    uint8_t one_ready_seen; // 本轮单发期间两个摩擦轮已经达速
+    uint8_t one_drop_seen; // 本轮单发达速后已经检测到摩擦轮掉速
+    uint8_t one_search; // 单发一齿未检测到掉速，正在半速连续空转
     uint32_t one_left; // 累计单发尚未按实际行程计热的齿数
     uint8_t heat_session_active; // 当前射击计热基准有效
     uint16_t jam_ticks; // 连续低速次数，每次2 ms
@@ -531,6 +535,9 @@ static void shooter_cancel_motion(uint32_t sequence)
     shooter_state.one_active = 0u;
     shooter_state.keep_finish = 0u;
     shooter_state.one_left = 0u;
+    shooter_state.one_ready_seen = 0u;
+    shooter_state.one_drop_seen = 0u;
+    shooter_state.one_search = 0u;
     shooter_state.jam_ticks = 0u;
     shooter_state.jam_grace_ticks = 0u;
     shooter_state.reverse_ticks = 0u;
@@ -806,7 +813,7 @@ static void shooter_update_permission(shooter_frame_t *frame)
     frame->fric_target = frame->fric_control && control->Shoot_mode != Shoot_Stop ? Shooter_Control.fric_target_rpm : 0.0f;
 }
 
-/*保留原摩擦轮瞬时达速状态，仅用于反馈显示*/
+/*更新摩擦轮瞬时达速状态，供反馈显示使用*/
 static void shooter_check_ready(shooter_frame_t *frame)
 {
     int16_t threshold = (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm); // 摩擦轮达速判定阈值（rpm）
@@ -856,6 +863,9 @@ static void shooter_accept_request(const shooter_frame_t *frame)
     {
         shooter_state.one_active = 0u;
         shooter_state.keep_finish = 0u;
+        shooter_state.one_ready_seen = 0u;
+        shooter_state.one_drop_seen = 0u;
+        shooter_state.one_search = 0u;
     }
     else if(one_count != 0u && shooter_state.one_active)
     {
@@ -870,6 +880,9 @@ static void shooter_accept_request(const shooter_frame_t *frame)
             Shooter_Control.loader_target_rad; // 静止时从上一目标累加，运动切入时从反馈起步
 
         shooter_state.keep_finish = (uint8_t)(one_count == 0u && keep_end);
+        shooter_state.one_ready_seen = 0u;
+        shooter_state.one_drop_seen = 0u;
+        shooter_state.one_search = 0u;
         shooter_state.one_target_rad = one_count != 0u ?
             origin + (fp32)SHOOTER_LOADER_DIRECTION * SHOOTER_LOADER_SLOT_RAD * (fp32)one_count :
             shooter_next_tooth(frame->loader_position_rad, SHOOTER_LOADER_DIRECTION);
@@ -896,14 +909,47 @@ static void shooter_finish_single(uint8_t shot_detected)
     Shooter_Control.loader_target_rad = shooter_state.one_target_rad;
 }
 
-/*单发到位即结束，连发补齿还需停稳，不附加固定确认延时*/
+/*单发一齿未掉速则半速连续空转，掉速后补完当前齿，连发补齿到位停稳结束*/
 static void shooter_update_single(const shooter_frame_t *frame)
 {
     if(!shooter_state.one_active || shooter_state.reverse_ticks != 0u)
         return;
+    if(!shooter_state.keep_finish && frame->fric_online && frame->fric_target > 0.0f)
+    {
+        if(abs(frame->right.speed_rpm) >= SHOOTER_DROP_DETECT_RPM &&
+           abs(frame->left.speed_rpm) >= SHOOTER_DROP_DETECT_RPM)
+            shooter_state.one_ready_seen = 1u;
+        else if(shooter_state.one_ready_seen)
+        {
+            shooter_state.one_drop_seen = 1u;
+            if(shooter_state.one_search)
+            {
+                fp32 goal = shooter_next_tooth(frame->loader_position_rad, SHOOTER_LOADER_DIRECTION); // 掉速时前方齿位，rad
+
+                if((goal - shooter_state.one_target_rad) * (fp32)SHOOTER_LOADER_DIRECTION > 0.0f)
+                    shooter_state.one_target_rad = goal;
+                shooter_state.one_search = 0u;
+                shooter_state.one_left = 1u;
+                shooter_state.motion_valid = 0u;
+            }
+        }
+    }
+    if(shooter_state.one_search)
+        return;
     if(fabsf(shooter_state.one_target_rad - frame->loader_position_rad) <= SHOOTER_ONE_TOL_RAD &&
        (!shooter_state.keep_finish || fabsf(frame->loader.DM_speed_rad_s) <= SHOOTER_HOME_STOP_RAD_S))
+    {
+        if(!shooter_state.keep_finish && !shooter_state.one_drop_seen)
+        {
+            shooter_state.one_search = 1u;
+            shooter_state.motion_valid = 0u;
+            shooter_state.jam_ticks = 0u;
+            shooter_state.jam_grace_ticks = 0u;
+            shooter_state.jam_position = frame->loader_position_rad;
+            return;
+        }
         shooter_finish_single(1u);
+    }
 }
 
 /* 按退让、单发、连发优先级选择拨弹目标速度，输出轴 rad/s。 */
@@ -916,12 +962,14 @@ static fp32 shooter_loader_velocity(ShootMode_e mode)
     }
     if(shooter_state.reverse_ticks != 0u)
         return SHOOTER_LOADER_REVERSE_RAD_S * (fp32)SHOOTER_LOADER_DIRECTION;
+    if(shooter_state.one_search)
+        return SHOOTER_LOADER_KEEP_RAD_S * 0.5f * (fp32)SHOOTER_LOADER_DIRECTION;
     if(shooter_state.one_active)
         return SHOOTER_LOADER_ONE_RAD_S * (fp32)SHOOTER_LOADER_DIRECTION;
     return Shooter_Control.heat_limited_loader_rad_s * (fp32)SHOOTER_LOADER_DIRECTION;
 }
 
-/*单发直接发固定终点；连发及退让沿用参考的起点加速度乘时间*/
+/*普通单发发固定终点；空转、连发及退让按起点加速度乘时间连续推进*/
 static void shooter_loader_motion(const shooter_frame_t *frame, fp32 velocity_rad_s)
 {
     const uint32_t now = HAL_GetTick(); // 本周期位置积分时刻，ms
@@ -938,7 +986,7 @@ static void shooter_loader_motion(const shooter_frame_t *frame, fp32 velocity_ra
         return;
     }
     shooter_state.moving = 1u;
-    if(shooter_state.one_active && shooter_state.reverse_ticks == 0u)
+    if(shooter_state.one_active && !shooter_state.one_search && shooter_state.reverse_ticks == 0u)
     {
         Shooter_Control.loader_target_rad = shooter_state.one_target_rad;
         shooter_state.motion_valid = 0u;
@@ -979,7 +1027,7 @@ static void shooter_update_jam(shooter_frame_t *frame)
     if(Shooter_Control.loader_velocity_rad_s * (fp32)SHOOTER_LOADER_DIRECTION <= 0.0f)
         return;
     /*单发到位确认期间不计卡弹，避免已经到齿位却再退让五齿*/
-    if(shooter_state.one_active &&
+    if(shooter_state.one_active && !shooter_state.one_search &&
        fabsf(shooter_state.one_target_rad - frame->loader_position_rad) <= SHOOTER_ONE_TOL_RAD)
     {
         shooter_state.jam_ticks = 0u;

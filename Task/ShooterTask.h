@@ -24,7 +24,7 @@ typedef struct
     fp32 heat_limited_loader_rad_s;    // 热量限制后的连发拨弹速度（rad/s，输出轴）
     fp32 fric_target_rpm;              // 弹速模型给出的摩擦轮目标转速（rpm）
     uint8_t loader_busy; // 存在单发待发、执行或卡弹退让动作
-    uint8_t fric_ready; // 摩擦轮瞬时达速显示，不作为单发停止条件
+    uint8_t fric_ready; // 摩擦轮瞬时达速状态，用于反馈显示
     uint8_t fault; /*0正常，3掉线，4回零或电机故障需重新上电；不再使用2卡弹次数超限*/
 } Shooter_Control_t;
 
