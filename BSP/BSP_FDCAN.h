@@ -46,6 +46,12 @@
 #define CAN1_DM_LOADER_ID       0x05u
 #define CAN1_DM_LOADER_TX_ID    0x105u
 #define CAN1_DM_LOADER_RX_ID    0x15u
+#define CAN1_DM_LOADER_RX_ID_ALT 0x11u /* 兼容拨弹电机 Master ID 配成 0x11 的情况（Yaw 已改 GM6020，0x11 空闲） */
+
+/* 拨弹反馈映射按当前电机助手截图：PMAX=12.5 rad、VMAX=314 rad/s。
+ * 反馈量程必须与电机一致；VMAX是解码范围，不是目标转速。 */
+#define LOADER_P_MAX            12.5f
+#define LOADER_V_MAX            314.0f
 
 /* DJI motors: CAN2 has two friction wheels. */
 #define CAN2_FRIC_RIGHT_RX_ID   0x202u

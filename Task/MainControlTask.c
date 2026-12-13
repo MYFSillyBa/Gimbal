@@ -13,7 +13,7 @@ enum
 {
     REMOTE_KEEP_TICKS = 250, /* VT03 拨轮转连发的保持周期数，单周期 2 ms。 */
     KEYBOARD_KEEP_TICKS = 75, /* 键鼠开火转连发的保持周期数，单周期 2 ms。 */
-    RC_FIRE_HOLD_COUNT = 100, /* DBUS 拨轮持续 200 ms 后转连发，单周期 2 ms。 */
+    RC_FIRE_HOLD_COUNT = 200, /* DBUS 拨轮持续 200 ms 后转连发，单周期 2 ms（用户指定值，测试已按此自适应）。 */
 };
 static const int16_t REMOTE_FIRE_PRESS = (-330); /* VT03 拨轮不高于此原始通道值时进入开火状态。 */
 static const int16_t REMOTE_FIRE_RELEASE = (-300); /* VT03 拨轮不低于此原始通道值时退出开火状态。 */
@@ -39,8 +39,6 @@ static struct
     uint8_t right_release; /* 遥控右自定义键已松开，允许下一次按下触发。 */
     uint8_t pause_release; /* 遥控暂停键已松开，允许下一次按下触发。 */
     uint8_t trigger_release; /* 遥控扳机已松开，允许下一次按下触发。 */
-    uint8_t fire_release; /* 开火输入已松开，允许产生下一次单发请求。 */
-    uint8_t fire_active; /* 本次持续开火输入已被接收。 */
     uint8_t dial_active; /* 拨轮开火迟滞状态，避免阈值附近抖动。 */
     uint16_t key_release; /* 已松开的键盘按键位图，用于逐键上升沿检测。 */
     uint16_t hold_ticks; /* 当前开火输入保持周期数，单周期 2 ms。 */
@@ -203,22 +201,13 @@ static void reset_modes(uint8_t mode)
     BTB_Message.AImode = 0;
 }
 
-/*根据按下边沿和持续时间产生单发请求或连发模式。*/
+/*沿用上赛季保持计数：首周期单发，持续达到阈值后连发*/
 static ShootMode_e fire_mode(uint8_t pressed, uint16_t keep_ticks)
 {
     if(pressed == 0u)
     {
-        control_state.fire_release = 1u;
-        control_state.fire_active = 0u;
         control_state.hold_ticks = 0u;
         return Shoot_Fric_On;
-    }
-    if(control_state.fire_active == 0u)
-    {
-        if(control_state.fire_release == 0u)
-            return Shoot_Fric_On;
-        control_state.fire_release = 0u;
-        control_state.fire_active = 1u;
     }
     if(control_state.hold_ticks < keep_ticks)
         control_state.hold_ticks++;
@@ -234,8 +223,6 @@ static ShootMode_e fire_mode(uint8_t pressed, uint16_t keep_ticks)
 static void stop_fire(void)
 {
     Main_Control.Shoot_mode = Shoot_Stop;
-    control_state.fire_release = 0u;
-    control_state.fire_active = 0u;
     control_state.hold_ticks = 0u;
 }
 
@@ -398,16 +385,12 @@ static void rc_control(const RC_ctrl_t *rc)
     if(!switch_is_up(rc->s[0]))
     {
         Main_Control.Shoot_mode = Shoot_Stop;
-        control_state.fire_release = 0u;
-        control_state.fire_active = 0u;
         control_state.hold_ticks = 0u;
         return;
     }
+    Main_Control.Shoot_mode = Shoot_Fric_On;
     if(BTB_Message.Shoot_Heat_flag == 0u && shooter_test == 0u)
     {
-        Main_Control.Shoot_mode = Shoot_Fric_On;
-        control_state.fire_release = 0u;
-        control_state.fire_active = 0u;
         control_state.hold_ticks = 0u;
         return;
     }

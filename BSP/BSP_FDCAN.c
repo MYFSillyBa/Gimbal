@@ -21,7 +21,8 @@ motor_measure_t gimbal_motor[3] = {
 };
 
 motor_measure_t shooter_motor[3] = {
-    [0] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
+    /* 拨弹电机掉线阈值放宽到 200 ms，避免偶发丢帧就锁存 fault=3。 */
+    [0] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = 20u},
     [1] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
     [2] = {.heart_beat = motor_heart_beat, .clear_cnt = motor_clear_cnt, .init_flag = 1u, .offline_max_cnt = FDCAN_OFFLINE_MAX},
 };
@@ -135,6 +136,19 @@ static void get_motor_measure_dm(motor_measure_t *motor, const uint8_t data[8])
     motor->raw_ecd = (uint16_t)((uint16_t)data[1] << 8 | data[2]);
     motor->DM_ecd = (fp32)motor->raw_ecd / 65535.0f * (P_MAX - P_MIN) + P_MIN;
     motor->DM_speed_rad_s = (fp32)((uint16_t)data[3] << 4 | (data[4] >> 4)) / 4095.0f * (V_MAX - V_MIN) + V_MIN; /* rad/s */
+    motor->Torque = (fp32)(((uint16_t)(data[4] & 0x0Fu) << 8) | data[5]) / 4095.0f * (T_MAX - T_MIN) + T_MIN;
+    motor->T_MOS = data[6];
+    motor->T_Rotor = data[7];
+}
+
+/* 拨弹电机按独立的位置/速度范围解析，避免与其它 DM4310 的范围配置混用。 */
+static void get_motor_measure_dm_loader(motor_measure_t *motor, const uint8_t data[8])
+{
+    motor->ID = data[0] & 0x0Fu;
+    motor->ERR = (data[0] >> 4) & 0x0Fu;
+    motor->raw_ecd = (uint16_t)((uint16_t)data[1] << 8 | data[2]);
+    motor->DM_ecd = (fp32)motor->raw_ecd / 65535.0f * (LOADER_P_MAX * 2.0f) - LOADER_P_MAX;
+    motor->DM_speed_rad_s = (fp32)((uint16_t)data[3] << 4 | (data[4] >> 4)) / 4095.0f * (LOADER_V_MAX * 2.0f) - LOADER_V_MAX;
     motor->Torque = (fp32)(((uint16_t)(data[4] & 0x0Fu) << 8) | data[5]) / 4095.0f * (T_MAX - T_MIN) + T_MIN;
     motor->T_MOS = data[6];
     motor->T_Rotor = data[7];
@@ -257,7 +271,8 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
                 break;
 
             case CAN1_DM_LOADER_RX_ID:
-                get_motor_measure_dm(&shooter_motor[0], rx_data);
+            case CAN1_DM_LOADER_RX_ID_ALT:
+                get_motor_measure_dm_loader(&shooter_motor[0], rx_data);
                 motor_clear_cnt(&shooter_motor[0]);
                 break;
 

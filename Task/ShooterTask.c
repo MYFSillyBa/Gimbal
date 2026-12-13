@@ -7,28 +7,29 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include "Vofa.h"
 
-volatile uint8_t shooter_test = 0u; /*台架测试开关：1跳过裁判热量限制，0恢复正常，复位后关闭*/
+volatile uint8_t shooter_test = 1u; /*台架测试开关：1跳过裁判热量限制，0恢复正常*/
+/* 诊断快照：调试器 Watch 输入 g_shooter_diag 查看最近一周期状态。
+ * [8] 是固件版本号，烧录后应等于 2026121303；对不上说明板子里不是这版固件。 */
+enum { SHOOTER_BUILD_ID = 2026121303 }; // 本次拨弹控制版本号
+volatile int32_t g_shooter_diag[12] = {0};
 
 /*仍需标定的参数*/
 enum
 {
-    speed_delay_ms = 500u,  // 预计弹速反馈延时（ms）
-    speed_window_ms = 200u, // 反馈时间匹配容差（ms）
-    SHOOTER_REVERSE_TICKS = 250u,           // 卡弹退让反转持续次数（每次 2 ms，共 500 ms）
-    SHOOTER_ONE_MIN_TICKS = 5u,             // 单发最少执行次数（每次 2 ms）
-    SHOOTER_ONE_TIMEOUT_TICKS = 250u,       // 单发超时次数（每次 2 ms）
-    SHOOTER_LOADER_DIRECTION = 1,           // 拨弹供弹方向的符号
-    SHOOTER_FRIC_READY_TICKS = 10u,         // 两侧方向正确且连续达速 20 ms
-    SHOOTER_MAX_JAM_RETRIES = 3u,           // 卡弹最多重试次数
-    SHOOTER_JAM_GRACE_TICKS = 100u,         // 开始供弹后的加速宽限，200 ms
-    SHOOTER_JAM_CONFIRM_TICKS = 250u,       // 低速持续 500 ms 判定卡弹
-    SHOOTER_HOME_WAIT_TICKS = 500u,         // 上电等待 1 s 再使能回零
-    SHOOTER_HOME_CONFIRM_TICKS = 10u,       // 到位且停稳连续 10 次
-    SHOOTER_HOME_TIMEOUT_TICKS = 3000u,     // 回零 6 s 未到位判失败
-    SHOOTER_HOME_HOLD_TICKS = 150u,         // 到位后保持 300 ms
-    SHOOTER_HOME_TOOTH_COUNT = 12u,         // 拨弹盘每圈齿位数
-    SHOOTER_LOADER_PERIOD_MS = 2u,          // 拨弹位置目标推进周期（ms）
+    speed_delay_ms = 500u,                 // 预计弹速反馈延时，ms
+    speed_window_ms = 200u,                // 弹速反馈时间匹配容差，ms
+    SHOOTER_LOADER_DIRECTION = -1,         // 参考工程的正常供弹方向
+    SHOOTER_REVERSE_TICKS = 250u,          // 参考卡弹退让时间，500 ms
+    SHOOTER_JAM_GRACE_TICKS = 100u,        // 参考供弹启动宽限，200 ms
+    SHOOTER_JAM_CONFIRM_TICKS = 250u,      // 参考低速卡弹确认时间，500 ms
+    SHOOTER_HOME_WAIT_TICKS = 500u,        // 参考上电等待时间，1 s
+    SHOOTER_ENABLE_WAIT_TICKS = 150u,      // 参考使能反馈等待上限，300 ms
+    SHOOTER_HOME_CONFIRM_TICKS = 25u,      // 到位且停稳连续确认50 ms，适配2 ms任务
+    SHOOTER_HOME_TIMEOUT_TICKS = 3000u,    // 参考回零超时，6 s
+    SHOOTER_HOME_HOLD_TICKS = 150u,        // 参考回零后保持时间，300 ms
+    SHOOTER_HOME_TOOTH_COUNT = 12u,        // 拨弹盘一圈12齿
 };
 static const fp32 SHOOTER_FRIC_RPM = 6500.0f;              // 摩擦轮转速（rpm）
 static const fp32 SHOOTER_FRIC_RPM_MIN = 5900.0f;          // 摩擦轮目标转速下限（rpm）
@@ -46,20 +47,19 @@ static const fp32 speed_deadband = 0.15f;    // 弹速误差死区（m/s）
 static const fp32 SHOOTER_DROP_DETECT_GAIN = 0.99375f; // 摩擦轮达速判定比例
 static const fp32 SHOOTER_HEAT_RESERVED = 23.0f;       // 预留热量余量
 static const fp32 SHOOTER_KEEP_MAX_FREQ = 16.0f;       // 连发频率上限（发/s）
-static const fp32 Fire_PID[5] = {15.0f, 0.0f, 20.0f, 16000.0f, 2000.0f};   // 摩擦轮速度环
+static const fp32 Fire_PID[5] = {8.0f, 0.0f, 0.0f, 16000.0f, 2000.0f};   // 摩擦轮速度环
 
-/*拨弹机构：DM4310，位置速度模式，10:1 减速，以下均为输出轴坐标*/
-static const fp32 SHOOTER_LOADER_SLOT_RAD = 0.5235987756f;   // 每槽对应的输出轴转角，2π/12
-static const fp32 SHOOTER_LOADER_RAD_S_PER_HZ = 0.5235987756f; // 每发/s 对应的输出轴速度
-static const fp32 SHOOTER_LOADER_ONE_RAD_S = 5.8f;           // 单发拨弹速度，约等于原 2000 rpm/36
-static const fp32 SHOOTER_LOADER_KEEP_RAD_S = 13.96f;        // 连发拨弹速度上限，约等于原 4800 rpm/36
-static const fp32 SHOOTER_LOADER_REVERSE_RAD_S = -11.6f;     // 卡弹退让反转速度，约等于原 -4000 rpm/36
-static const fp32 SHOOTER_HOME_SPEED_RAD_S = 13.6f;          // 回零速度上限，约等于 1300 rpm/10
-static const fp32 SHOOTER_HOME_TOL_RAD = 0.05f;              // 回零允许的位置误差，rad
-static const fp32 SHOOTER_HOME_STOP_RAD_S = 0.20f;           // 回零允许的停稳速度，rad/s
-static const fp32 SHOOTER_HOME_TRAVEL_RAD = 6.6331853f;      // 回零行程保护，超过一圈加余量
-static const fp32 SHOOTER_JAM_SPEED_RAD_S = 0.50f;           // 供弹时低于此速度视为堵转，rad/s
-static const fp32 SHOOTER_LOADER_MARGIN_RAD = 2.0f;          // 位置目标与实际位置允许的最大偏差
+/*4310kadan参考速度：电机轴rpm ÷ 10 × 2π/60，转换为输出轴rad/s*/
+static const fp32 SHOOTER_LOADER_SLOT_RAD = 0.5235987756f;    // 一齿转角，2π/12
+static const fp32 SHOOTER_LOADER_RAD_S_PER_HZ = 0.5235987756f; // 一发/s对应的输出轴角速度
+static const fp32 SHOOTER_LOADER_ONE_RAD_S = 10.4719755f;     // 单发位置指令速度上限，参考1000 rpm
+static const fp32 SHOOTER_LOADER_KEEP_RAD_S = 10.4719755f;    // 连发速度上限，参考1000 rpm
+static const fp32 SHOOTER_LOADER_REVERSE_RAD_S = -5.23598775f; // 相对供弹方向的退让速度，参考500 rpm
+static const fp32 SHOOTER_HOME_SPEED_RAD_S = 13.6135682f;     // 回零速度上限，参考1300 rpm
+static const fp32 SHOOTER_HOME_TOL_RAD = 0.05f;               // 参考回零及一齿定位允许误差，rad
+static const fp32 SHOOTER_HOME_STOP_RAD_S = 0.20f;            // 参考到位停稳速度，rad/s
+static const fp32 SHOOTER_HOME_TRAVEL_RAD = 6.6331853f;       // 参考回零行程上限，rad
+static const fp32 SHOOTER_JAM_SPEED_RAD_S = 1.04719755f;      // 参考卡弹低速阈值，100 rpm/10
 
 /*固定参数与运行状态*/
 
@@ -80,7 +80,8 @@ static const fp32 shooter_control_dt = 0.002f;       // 每周期热量冷却计
 /* 拨弹回零状态机。 */
 typedef enum
 {
-    LOADER_HOME_WAIT = 0, // 上电等待并周期性发送使能
+    LOADER_HOME_WAIT = 0, // 首次上电等待，结束后申请一次回零
+    LOADER_HOME_START,    // 仅上电时等待使能反馈，再开始齿位回零
     LOADER_HOME_MOVE,     // 正转到下一个齿位软零位
     LOADER_HOME_HOLD,     // 到位后保持
     LOADER_HOME_RUN,      // 回零完成，进入正常拨弹
@@ -99,41 +100,50 @@ typedef struct
     motor_measure_t right; // 右摩擦轮反馈快照
     motor_measure_t left; // 左摩擦轮反馈快照
     Main_Control_t control; // 主控模式与单发请求快照
+    uint8_t fric_online; // 两个摩擦轮均在线，独立于拨弹反馈
+    uint8_t loader_online; // 拨弹电机在线
     uint8_t online; // 三个发射电机均在线
-    uint8_t enabled; // 遥控、主控模式和故障状态允许启动摩擦轮
+    uint8_t fric_control; // 允许摩擦轮速度闭环，退出发射档时以零转速制动
+    uint8_t enabled; // 遥控、回路在线和故障状态允许拨弹
     uint8_t heat_can_fire; // 当前热量允许拨弹
     uint8_t auto_permitted; // 自瞄状态允许拨弹
-    uint8_t one_fric_ready; // 单发使用的瞬时摩擦轮达速标志
+    uint8_t one_fric_ready; // 摩擦轮瞬时达速标志，仅用于反馈显示
     fp32 loader_position_rad; // 解卷绕后的拨弹输出轴连续位置，rad
     fp32 fric_target; // 本周期摩擦轮目标转速绝对值（rpm）
 } shooter_frame_t;
 
 static struct
 {
-    uint32_t sequence; // 已接收的单发序号
-    uint8_t pending; // 已接收但尚未启动的单发请求
-    uint8_t one_active; // 单发动作正在执行
-    uint8_t one_heat_counted; // 本次单发已由编码器行程计热
-    uint8_t one_fric_ready_seen; // 本次单发曾观测到摩擦轮达速
-    uint8_t jam_retries; // 本轮射击已执行的卡弹退让次数
-    uint8_t heat_session_active; // 已建立当前射击行程的计热基准
-    uint16_t ready_ticks; // 摩擦轮连续正确达速次数（每次 2 ms）
-    uint16_t one_ticks; // 本次单发已执行次数，含退让（每次 2 ms）
-    uint16_t jam_ticks; // 供弹时低速持续次数（每次 2 ms）
-    uint16_t jam_grace_ticks; // 供弹开始后的加速宽限次数（每次 2 ms）
-    uint16_t reverse_ticks; // 卡弹退让反转剩余次数（每次 2 ms）
-    fp32 heat_high_water; // 本轮射击到达过的最远正向输出轴位置，rad
-    fp32 heat_progress; // 不足一槽的有效正向累计转角，rad
-} shooter_state; // 单发、达速、卡弹和计热的内部状态
+    uint32_t sequence; // 已接收的单发序号，忙时不排队
+    ShootMode_e last_mode; // 上周期发射模式，识别单发脉冲
+    uint8_t one_active; // 固定一齿单发正在执行
+    uint8_t one_heat_counted; // 本次单发已按编码器行程计热
+    uint8_t one_settle; // 单发终点停稳确认次数，每次2 ms
+    uint8_t heat_session_active; // 当前射击计热基准有效
+    uint16_t jam_ticks; // 连续低速次数，每次2 ms
+    uint16_t jam_grace_ticks; // 供弹启动宽限次数，每次2 ms
+    uint16_t reverse_ticks; // 卡弹退让剩余次数，每次2 ms
+    uint8_t motion_valid; // 连发或退让的位置积分锚点有效
+    uint8_t moving; // 拨弹动作尚未停止，独立于卡弹切换的积分锚点
+    uint8_t wait_trigger; // 安全或掉线恢复后，等待新的单发触发再允许拨弹
+    uint32_t motion_tick; // 积分锚点时刻，ms
+    fp32 motion_anchor_rad; // 积分锚点位置，rad
+    fp32 motion_velocity; // 当前积分使用的输出轴速度，rad/s
+    fp32 one_target_rad; // 单发固定终点，退让后仍使用该终点，rad
+    fp32 heat_high_water; // 当前计热行程的最远正向位置，rad
+    fp32 heat_progress; // 尚不足一齿的有效正向累计行程，rad
+} shooter_state; // 拨弹请求、参考卡弹退让及原有计热状态
 
 static struct
 {
-    loader_home_state_e state; // 当前回零阶段
-    uint16_t ticks; // 当前阶段计数，每次 2 ms
-    uint8_t settle; // 到位且停稳的连续次数
-    fp32 start_rad; // 回零起点位置，rad
-    fp32 target_rad; // 本次回零的齿位软零位，rad
-} loader_home; // 上电 12 齿位回零状态
+    loader_home_state_e state; // 上电回零阶段
+    uint16_t ticks; // 当前阶段次数，每次2 ms
+    uint16_t enable_ticks; // 使能反馈等待次数，每次2 ms
+    uint8_t settle; // 回零到位停稳的连续次数
+    uint8_t enabled; // 已发送拨弹使能
+    fp32 start_rad; // 上电回零起点，rad
+    fp32 target_rad; // 上电回零固定终点，rad
+} loader_home; // 仅上电回零一次，不再安排停发回零
 
 static fp32 loader_last_raw_rad; // 上一帧 DM 位置反馈，rad
 static uint32_t loader_last_pos_tick; // 上一帧位置反馈时刻，ms
@@ -165,13 +175,14 @@ static void shooter_read_feedback(shooter_frame_t *frame);
 static fp32 loader_position_update(const motor_measure_t *motor);
 static fp32 shooter_next_tooth(fp32 position_rad);
 static void shooter_home_fail(void);
+static void shooter_loader_enable(const shooter_frame_t *frame);
 static void shooter_loader_home(const shooter_frame_t *frame);
 static void shooter_update_permission(shooter_frame_t *frame);
 static void shooter_check_ready(shooter_frame_t *frame);
-static void shooter_stop(const Main_Control_t *control);
+static void shooter_stop(const shooter_frame_t *frame);
 static void shooter_accept_request(const shooter_frame_t *frame);
 static void shooter_finish_single(uint8_t shot_detected);
-static void shooter_update_single(uint8_t one_fric_ready);
+static void shooter_update_single(const shooter_frame_t *frame);
 static fp32 shooter_loader_velocity(ShootMode_e mode);
 static void shooter_loader_motion(const shooter_frame_t *frame, fp32 velocity_rad_s);
 static void shooter_update_jam(shooter_frame_t *frame);
@@ -189,6 +200,7 @@ void Shooter_Task(void *argument)
     for (;;)
     {
         Shooter_Step();
+        Vofa_Send4Float(shooter_motor[1].speed_rpm,shooter_motor[2].speed_rpm,shooter_motor[1].given_current,shooter_motor[2].given_current);
         vTaskDelayUntil(&last_wake, period);
     }
 }
@@ -200,6 +212,7 @@ void Shooter_Init(void)
     memset(&shooter_state, 0, sizeof(shooter_state));
     memset(&loader_home, 0, sizeof(loader_home));
     shooter_state.sequence = Main_Control.single_shot_seq;
+    shooter_state.last_mode = Main_Control.Shoot_mode;
     loader_home.state = LOADER_HOME_WAIT;
     loader_position_valid = 0u;
     Shooter_Control.loader_position_rad = 0.0f;
@@ -216,17 +229,38 @@ void Shooter_Init(void)
 /* 按反馈、回零、热量、许可、拨弹和输出顺序执行一次发射控制。 */
 void Shooter_Step(void)
 {
-    shooter_frame_t frame; // 本周期电机与主控快照及计算结果
+    shooter_frame_t frame; // 本周期电机、遥控和许可快照
+
     shooter_read_feedback(&frame);
-    shooter_loader_home(&frame);
     shooter_heat_update(frame.loader_position_rad, frame.online);
     shooter_update_speed();
     shooter_keep_heat_limit_update();
     shooter_update_permission(&frame);
     shooter_check_ready(&frame);
-    shooter_update_loader(&frame);
+    shooter_loader_enable(&frame);
+    if(loader_home.state == LOADER_HOME_RUN)
+        shooter_update_loader(&frame);
+    else
+    {
+        shooter_cancel_motion(frame.control.single_shot_seq);
+        shooter_state.last_mode = frame.control.Shoot_mode;
+        shooter_loader_home(&frame);
+    }
     shooter_calc_current(&frame);
     shooter_send_output(&frame);
+
+    g_shooter_diag[0] = (int32_t)Shooter_Control.fault;
+    g_shooter_diag[1] = (int32_t)frame.loader_online;
+    g_shooter_diag[2] = (int32_t)loader_home.state;
+    g_shooter_diag[3] = (int32_t)frame.enabled;
+    g_shooter_diag[4] = (int32_t)frame.heat_can_fire;
+    g_shooter_diag[5] = (int32_t)frame.control.Shoot_mode;
+    g_shooter_diag[6] = (int32_t)(Shooter_Control.loader_velocity_rad_s * 1000.0f);
+    g_shooter_diag[7] = (int32_t)(frame.loader_position_rad * 1000.0f);
+    g_shooter_diag[8] = SHOOTER_BUILD_ID;
+    g_shooter_diag[9] = (int32_t)(frame.loader.DM_ecd * 1000.0f);
+    g_shooter_diag[10] = (int32_t)(frame.loader.DM_speed_rad_s * 1000.0f);
+    g_shooter_diag[11] = (int32_t)(Shooter_Control.loader_target_rad * 1000.0f);
 }
 
 /* 绑定发射电机并初始化速度环和转速初值。 */
@@ -373,8 +407,9 @@ static void shooter_heat_update(fp32 position_rad, uint8_t online)
     fp32 forward_position = position_rad * (fp32)SHOOTER_LOADER_DIRECTION; // 统一正向后的拨弹输出轴连续位置，rad
     /* 当前是否存在单发或连发请求。 */
     uint8_t requested =
-        (uint8_t)(Main_Control.Shoot_mode == Shoot_Keep || shooter_state.one_active ||
-                  shooter_state.pending || Main_Control.single_shot_seq != shooter_state.sequence);
+        (uint8_t)(loader_home.state == LOADER_HOME_RUN &&
+                  (Main_Control.Shoot_mode == Shoot_Keep || Main_Control.Shoot_mode == Shoot_One ||
+                   shooter_state.one_active || Main_Control.single_shot_seq != shooter_state.sequence));
     if(online == 0u || requested == 0u || shooter_state.heat_session_active == 0u)
     {
         shooter_state.heat_high_water = forward_position;
@@ -454,22 +489,24 @@ static void shooter_keep_heat_limit_update(void)
     }
 
     Shooter_Control.heat_limited_loader_rad_s =
-        ShooterLimit(omega * SHOOTER_LOADER_RAD_S_PER_HZ, 0.0f, SHOOTER_LOADER_KEEP_RAD_S);
+        ShooterLimit(omega * SHOOTER_LOADER_RAD_S_PER_HZ, 0.0f,
+                     SHOOTER_LOADER_KEEP_RAD_S);
 }
 
 /* 取消待发、单发和退让动作，并清空拨弹动作状态。 */
 static void shooter_cancel_motion(uint32_t sequence)
 {
     shooter_state.sequence = sequence;
-    shooter_state.pending = 0u;
     shooter_state.one_active = 0u;
-    shooter_state.one_fric_ready_seen = 0u;
-    shooter_state.one_ticks = 0u;
+    shooter_state.one_settle = 0u;
     shooter_state.jam_ticks = 0u;
     shooter_state.jam_grace_ticks = 0u;
     shooter_state.reverse_ticks = 0u;
+    shooter_state.motion_valid = 0u;
+    shooter_state.moving = 0u;
     shooter_state.heat_session_active = 0u;
     shooter_state.heat_progress = 0.0f;
+    Shooter_Control.loader_velocity_rad_s = 0.0f;
     Shooter_Control.loader_busy = 0u;
 }
 
@@ -483,8 +520,9 @@ static void shooter_read_feedback(shooter_frame_t *frame)
     frame->control = Main_Control;
     taskEXIT_CRITICAL();
     frame->loader_position_rad = loader_position_update(&frame->loader);
-    frame->online = (uint8_t)(frame->loader.init_flag == 0u && frame->right.init_flag == 0u &&
-                              frame->left.init_flag == 0u);
+    frame->loader_online = (uint8_t)(frame->loader.init_flag == 0u);
+    frame->fric_online = (uint8_t)(frame->right.init_flag == 0u && frame->left.init_flag == 0u);
+    frame->online = (uint8_t)(frame->loader_online != 0u && frame->fric_online != 0u);
 }
 
 /* 用反馈速度挑选 DM 位置回绕分支，保持输出轴位置连续。 */
@@ -492,7 +530,9 @@ static fp32 loader_position_update(const motor_measure_t *motor)
 {
     const uint32_t now = HAL_GetTick(); // 本帧反馈时刻，ms
     const fp32 raw = motor->DM_ecd; // DM 反馈的输出轴位置，rad，按电机位置范围回绕
-    const fp32 wrap[5] = {0.0f, 6.283185307f, -6.283185307f, 12.566370614f, -12.566370614f}; // 回绕候选位移
+    /* 与参考工程 4310kadan 一致：回绕候选为 0、±2π、±2×P_MAX。 */
+    const fp32 wrap[5] = {0.0f, 6.283185307f, -6.283185307f,
+                          LOADER_P_MAX * 2.0f, -LOADER_P_MAX * 2.0f}; // 回绕候选位移
     fp32 change; // 相对上一帧的原始位置差，rad
     fp32 expected; // 按反馈速度预测的位移，rad
     fp32 best; // 与预测最接近的回绕位移，rad
@@ -534,23 +574,22 @@ static fp32 loader_position_update(const motor_measure_t *motor)
     return Shooter_Control.loader_position_rad;
 }
 
-/* 计算正方向上遇到的下一个齿位，已在齿位 0.001 rad 内时保持当前位置。 */
+/*按4310kadan计算正转方向的下一个齿位，已在齿位时不多走一齿*/
 static fp32 shooter_next_tooth(fp32 position_rad)
 {
-    const fp32 pitch = 6.283185307f / (fp32)SHOOTER_HOME_TOOTH_COUNT; // 每个齿位的输出轴转角，rad
-    const fp32 index = position_rad / pitch; // 当前位置对应的齿位序号
+    const fp32 pitch = 6.283185307f / (fp32)SHOOTER_HOME_TOOTH_COUNT; // 一齿输出轴转角，rad
+    const fp32 index = position_rad / pitch; // 当前所在齿位序号
 
-    if(!isfinite(position_rad))
-        return position_rad;
     if(fabsf(position_rad - roundf(index) * pitch) <= 0.001f)
         return position_rad;
     return ceilf(index) * pitch;
 }
 
-/* 回零失败：失能拨弹电机并锁存故障，需关闭摩擦轮或回安全模式清除。 */
+/*回零失败：失能并锁存故障，重新上电后才重建回零请求*/
 static void shooter_home_fail(void)
 {
-    CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_LOADER_ID);
+    CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_LOADER_TX_ID);
+    loader_home.enabled = 0u;
     Shooter_Control.fault = 4u;
     Shooter_Control.loader_home_active = 0u;
     Shooter_Control.loader_home_done = 0u;
@@ -558,41 +597,69 @@ static void shooter_home_fail(void)
     loader_home.state = LOADER_HOME_FAIL;
 }
 
-/* 上电等待、使能、正转到下一个齿位并保持，完成后才允许正常拨弹。 */
+/*从失能状态恢复时只重新使能并同步位置，不重置回零状态*/
+static void shooter_loader_enable(const shooter_frame_t *frame)
+{
+    if(loader_home.enabled || loader_home.state == LOADER_HOME_WAIT ||
+       loader_home.state == LOADER_HOME_FAIL || frame->control.Control_type != Control_Mode ||
+       !MainControl_IsOnline())
+        return;
+    CAN_cmd_dm_enable(&hfdcan1, CAN1_DM_LOADER_TX_ID);
+    loader_home.enabled = 1u;
+    loader_home.enable_ticks = 0u;
+    Shooter_Control.loader_target_rad = frame->loader_position_rad;
+    Shooter_Control.loader_velocity_rad_s = 0.0f;
+    if(loader_home.state == LOADER_HOME_RUN)
+    {
+        /*恢复时消费旧请求，按新位置保持，不能接着执行安全前的拨弹*/
+        shooter_cancel_motion(frame->control.single_shot_seq);
+        shooter_state.last_mode = frame->control.Shoot_mode;
+        shooter_state.wait_trigger = 1u;
+    }
+}
+
+/*仅在上电时回零一次，以非阻塞步骤适配原有2 ms发射任务*/
 static void shooter_loader_home(const shooter_frame_t *frame)
 {
+    if(frame->control.Control_type != Control_Mode || !MainControl_IsOnline() ||
+       loader_home.state == LOADER_HOME_FAIL)
+        return;
+    if(loader_home.state == LOADER_HOME_WAIT)
+    {
+        Shooter_Control.loader_target_rad = frame->loader_position_rad;
+        if(++loader_home.ticks >= SHOOTER_HOME_WAIT_TICKS)
+        {
+            loader_home.state = LOADER_HOME_START;
+            loader_home.ticks = 0u;
+        }
+        return;
+    }
+    if(!loader_home.enabled)
+        return;
+    if(frame->loader_online == 0u || frame->loader.ERR != 1u)
+    {
+        if(frame->loader.ERR >= 8u || ++loader_home.enable_ticks >= SHOOTER_ENABLE_WAIT_TICKS)
+            shooter_home_fail();
+        return;
+    }
+    loader_home.enable_ticks = 0u;
+    if(!isfinite(frame->loader_position_rad) || !isfinite(frame->loader.DM_ecd) ||
+       !isfinite(frame->loader.DM_speed_rad_s))
+    {
+        shooter_home_fail();
+        return;
+    }
     switch(loader_home.state)
     {
-    case LOADER_HOME_WAIT:
-        if(frame->online == 0u || frame->control.Control_type != Control_Mode)
-        {
-            loader_home.ticks = 0u;
-            Shooter_Control.loader_target_rad = frame->loader_position_rad;
-            Shooter_Control.loader_velocity_rad_s = 0.0f;
-            return;
-        }
-        if((loader_home.ticks % 25u) == 0u)
-        {
-            CAN_cmd_dm_enable(&hfdcan1, CAN1_DM_LOADER_ID);
-        }
-        Shooter_Control.loader_target_rad = frame->loader_position_rad;
-        Shooter_Control.loader_velocity_rad_s = 0.0f;
-        if(++loader_home.ticks < SHOOTER_HOME_WAIT_TICKS)
-            return;
-        /* 以当前反馈位置为基准，选取正方向上的下一个齿位。 */
+    case LOADER_HOME_START:
         loader_home.start_rad = frame->loader_position_rad;
         loader_home.target_rad = shooter_next_tooth(frame->loader_position_rad);
-        loader_home.settle = 0u;
         loader_home.ticks = 0u;
+        loader_home.settle = 0u;
         loader_home.state = LOADER_HOME_MOVE;
         Shooter_Control.loader_home_active = 1u;
-        break;
-
+        /* fall through */
     case LOADER_HOME_MOVE:
-        if((loader_home.ticks % 25u) == 0u)
-        {
-            CAN_cmd_dm_enable(&hfdcan1, CAN1_DM_LOADER_ID);
-        }
         Shooter_Control.loader_target_rad = loader_home.target_rad;
         Shooter_Control.loader_velocity_rad_s = SHOOTER_HOME_SPEED_RAD_S;
         if(fabsf(frame->loader_position_rad - loader_home.start_rad) > SHOOTER_HOME_TRAVEL_RAD ||
@@ -611,11 +678,8 @@ static void shooter_loader_home(const shooter_frame_t *frame)
             }
         }
         else
-        {
             loader_home.settle = 0u;
-        }
         break;
-
     case LOADER_HOME_HOLD:
         Shooter_Control.loader_target_rad = loader_home.target_rad;
         Shooter_Control.loader_velocity_rad_s = SHOOTER_HOME_SPEED_RAD_S;
@@ -624,13 +688,9 @@ static void shooter_loader_home(const shooter_frame_t *frame)
             loader_home.state = LOADER_HOME_RUN;
             Shooter_Control.loader_home_active = 0u;
             Shooter_Control.loader_home_done = 1u;
-            Shooter_Control.loader_target_rad = loader_home.target_rad;
             Shooter_Control.loader_velocity_rad_s = 0.0f;
         }
         break;
-
-    case LOADER_HOME_RUN:
-    case LOADER_HOME_FAIL:
     default:
         break;
     }
@@ -640,94 +700,98 @@ static void shooter_loader_home(const shooter_frame_t *frame)
 static void shooter_update_permission(shooter_frame_t *frame)
 {
     const Main_Control_t *control = &frame->control; // 本周期主控请求快照
-    if(frame->online == 0u && control->Control_type == Control_Mode && control->Shoot_mode != Shoot_Stop)
+    /* 台架模式只需要拨弹电机在线；正常模式仍要求三个发射电机都在线。 */
+    const uint8_t motion_online = (shooter_test != 0u) ? frame->loader_online : frame->online;
+
+    if(motion_online == 0u && control->Control_type == Control_Mode && control->Shoot_mode != Shoot_Stop)
     {
         Shooter_Control.fault = 3u;
     }
-    frame->enabled =
-        (uint8_t)(control->Control_type == Control_Mode && MainControl_IsOnline() && frame->online &&
-                  control->Shoot_mode != Shoot_Stop && Shooter_Control.fault != 3u);
+    else if(Shooter_Control.fault == 3u && motion_online != 0u)
+    {
+        /* 反馈恢复后立即清除掉线锁存，保证使能与反馈不再互相等待。 */
+        Shooter_Control.fault = 0u;
+    }
+    frame->fric_control =
+        (uint8_t)(control->Control_type == Control_Mode && MainControl_IsOnline() && frame->fric_online);
+    if(BTB_RefereeIsValid() && BTB_Message.HP_state == 0u)
+        frame->fric_control = 0u;
+    if(shooter_test != 0u)
+    {
+        /* 台架模式不因摩擦轮反馈抖动中断连发。 */
+        frame->enabled = (uint8_t)(control->Control_type == Control_Mode && MainControl_IsOnline() &&
+                                  frame->loader_online != 0u && control->Shoot_mode != Shoot_Stop &&
+                                  Shooter_Control.fault != 3u);
+    }
+    else
+    {
+        frame->enabled = (uint8_t)(frame->fric_control != 0u && frame->online != 0u &&
+                                  control->Shoot_mode != Shoot_Stop && Shooter_Control.fault != 3u);
+    }
     if(BTB_RefereeIsValid() && BTB_Message.HP_state == 0u)
         frame->enabled = 0u;
     frame->heat_can_fire = shooter_heat_can_fire();
     frame->auto_permitted = (uint8_t)(control->Gimbal_mode != Gimbal_AI ||
                                       BTB_Message.AI_Fire_Control == 0u || Gimbal_AutoFireReady());
-    frame->fric_target = frame->enabled ? Shooter_Control.fric_target_rpm : 0.0f;
+    frame->fric_target = frame->fric_control && control->Shoot_mode != Shoot_Stop ? Shooter_Control.fric_target_rpm : 0.0f;
 }
 
-/* 分别更新单发瞬时达速判定和连发持续达速判定。 */
+/*保留原摩擦轮瞬时达速状态，仅用于反馈显示*/
 static void shooter_check_ready(shooter_frame_t *frame)
 {
     int16_t threshold = (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm); // 摩擦轮达速判定阈值（rpm）
-    /* 两侧摩擦轮方向正确且均达到阈值。 */
-    uint8_t signed_ready =
-        (uint8_t)(frame->right.speed_rpm <= -threshold && frame->left.speed_rpm >= threshold);
-    /* 单发沿用瞬时转速绝对值判定；连发要求方向正确且连续达速 20 ms。 */
     frame->one_fric_ready =
         (uint8_t)(abs(frame->right.speed_rpm) >= threshold && abs(frame->left.speed_rpm) >= threshold);
-    if(frame->enabled && signed_ready)
-    {
-        if(shooter_state.ready_ticks < SHOOTER_FRIC_READY_TICKS)
-            shooter_state.ready_ticks++;
-    }
-    else
-    {
-        shooter_state.ready_ticks = 0u;
-    }
-    Shooter_Control.fric_ready = shooter_state.ready_ticks >= SHOOTER_FRIC_READY_TICKS;
+    Shooter_Control.fric_ready = (uint8_t)(frame->fric_target > 0.0f && frame->one_fric_ready != 0u);
 }
 
 /* 停止发射动作；明确停机后才清除掉线故障。 */
-static void shooter_stop(const Main_Control_t *control)
+static void shooter_stop(const shooter_frame_t *frame)
 {
-    shooter_cancel_motion(control->single_shot_seq);
-    shooter_state.ready_ticks = 0u;
-    shooter_state.jam_retries = 0u;
-    /* 掉线故障必须先关摩擦轮或回安全模式，防止重连后直接恢复拨弹。 */
-    if(control->Shoot_mode == Shoot_Stop || control->Control_type == Security_Mode)
+    /*只在停止边沿锁定一次位置，空闲时不追随反馈噪声改写目标*/
+    if(shooter_state.moving)
+        Shooter_Control.loader_target_rad = frame->loader_position_rad;
+    shooter_cancel_motion(frame->control.single_shot_seq);
+    if(frame->control.Shoot_mode == Shoot_Stop || frame->control.Control_type == Security_Mode)
     {
-        if(Shooter_Control.fault == 4u)
-        {
-            /* 重新从等待阶段开始，使能和回零都会重做。 */
-            loader_home.state = LOADER_HOME_WAIT;
-            loader_home.ticks = 0u;
-            loader_home.settle = 0u;
-            loader_position_valid = 0u;
-        }
-        Shooter_Control.fault = 0u;
+        if(Shooter_Control.fault != 4u)
+            Shooter_Control.fault = 0u;
     }
-    PID_clear(&Shooter_Control.right_fric_pid);
-    PID_clear(&Shooter_Control.left_fric_pid);
+    if(frame->fric_target == 0.0f)
+    {
+        PID_clear(&Shooter_Control.right_fric_pid);
+        PID_clear(&Shooter_Control.left_fric_pid);
+    }
 }
 
-/* 接收新的单发序号并处理单发、连发之间的切换。 */
+/*沿用上赛季单发保持逻辑，正在单发时不排队，连发立即接管*/
 static void shooter_accept_request(const shooter_frame_t *frame)
 {
-    const Main_Control_t *control = &frame->control; // 本周期主控请求快照
-    if(control->single_shot_seq != shooter_state.sequence)
+    const Main_Control_t *control = &frame->control; // 本周期主控请求
+    const uint8_t one_request = (uint8_t)(control->single_shot_seq != shooter_state.sequence ||
+        (control->Shoot_mode == Shoot_One && shooter_state.last_mode != Shoot_One)); // 单发触发边沿
+
+    shooter_state.sequence = control->single_shot_seq;
+    shooter_state.last_mode = control->Shoot_mode;
+    if(shooter_state.wait_trigger)
     {
-        shooter_state.sequence = control->single_shot_seq;
-        shooter_state.pending = 1u;
-    }
-    if(control->Shoot_mode == Shoot_Fric_On && !shooter_state.one_active && !shooter_state.pending)
-    {
-        shooter_state.reverse_ticks = 0u;
-        shooter_state.jam_ticks = 0u;
-        shooter_state.jam_grace_ticks = 0u;
-        shooter_state.jam_retries = 0u;
+        if(!one_request)
+            return;
+        shooter_state.wait_trigger = 0u;
     }
     if(control->Shoot_mode == Shoot_Keep)
-    {
-        shooter_state.pending = 0u;
         shooter_state.one_active = 0u;
-    }
-    else if(shooter_state.pending && !shooter_state.one_active)
+    else if(one_request && !shooter_state.one_active)
     {
-        shooter_state.pending = 0u;
         shooter_state.one_active = 1u;
         shooter_state.one_heat_counted = 0u;
-        shooter_state.one_fric_ready_seen = frame->one_fric_ready;
-        shooter_state.one_ticks = 0u;
+        shooter_state.one_settle = 0u;
+        shooter_state.jam_ticks = 0u;
+        shooter_state.jam_grace_ticks = 0u;
+        shooter_state.reverse_ticks = 0u;
+        shooter_state.motion_valid = 0u;
+        shooter_state.one_target_rad = frame->loader_position_rad +
+            (fp32)SHOOTER_LOADER_DIRECTION * SHOOTER_LOADER_SLOT_RAD;
     }
 }
 
@@ -739,81 +803,99 @@ static void shooter_finish_single(uint8_t shot_detected)
         Shooter_Control.heat += SHOOTER_HEAT_PER_BULLET;
         shooter_record_shot();
     }
-    shooter_state.heat_session_active = 0u;
-    shooter_state.heat_progress = 0.0f;
-    shooter_state.one_active = 0u;
-    shooter_state.one_fric_ready_seen = 0u;
-    shooter_state.reverse_ticks = 0u;
-    shooter_state.jam_ticks = 0u;
-    shooter_state.jam_grace_ticks = 0u;
-    shooter_state.one_ticks = 0u;
-    shooter_state.jam_retries = 0u;
+    shooter_cancel_motion(shooter_state.sequence);
+    Shooter_Control.loader_target_rad = shooter_state.one_target_rad;
 }
 
-/* 按原单发逻辑检查达速后掉速或 500 ms 超时。 */
-static void shooter_update_single(uint8_t one_fric_ready)
+/*单发只按一齿位置及停稳结束，不使用掉速或500 ms停止条件*/
+static void shooter_update_single(const shooter_frame_t *frame)
 {
-    uint8_t shot_detected; /* 曾达速且超过最短单发时间后出现掉速。 */
-
-    if(shooter_state.one_active == 0u)
+    if(!shooter_state.one_active || shooter_state.reverse_ticks != 0u)
         return;
-    /* 从开始拨弹计时，退让也计入 500 ms；曾达速后掉速才视为出弹。 */
-    if(one_fric_ready)
-        shooter_state.one_fric_ready_seen = 1u;
-    shooter_state.one_ticks++;
-
-    shot_detected = (uint8_t)(shooter_state.one_fric_ready_seen &&
-                                      shooter_state.one_ticks >= SHOOTER_ONE_MIN_TICKS && !one_fric_ready);
-    if(shot_detected || shooter_state.one_ticks >= SHOOTER_ONE_TIMEOUT_TICKS)
+    if(fabsf(shooter_state.one_target_rad - frame->loader_position_rad) <= SHOOTER_HOME_TOL_RAD &&
+       fabsf(frame->loader.DM_speed_rad_s) <= SHOOTER_HOME_STOP_RAD_S)
     {
-        shooter_finish_single(shot_detected);
+        if(++shooter_state.one_settle >= SHOOTER_HOME_CONFIRM_TICKS)
+            shooter_finish_single(1u);
     }
+    else
+        shooter_state.one_settle = 0u;
 }
 
 /* 按退让、单发、连发优先级选择拨弹目标速度，输出轴 rad/s。 */
 static fp32 shooter_loader_velocity(ShootMode_e mode)
 {
-    if(shooter_state.reverse_ticks > 0u)
+    if(mode != Shoot_Keep && !shooter_state.one_active)
     {
-        shooter_state.reverse_ticks--;
-        return SHOOTER_LOADER_REVERSE_RAD_S * (fp32)SHOOTER_LOADER_DIRECTION;
+        shooter_state.reverse_ticks = 0u;
+        return 0.0f;
     }
+    if(shooter_state.reverse_ticks != 0u)
+        return SHOOTER_LOADER_REVERSE_RAD_S * (fp32)SHOOTER_LOADER_DIRECTION;
     if(shooter_state.one_active)
         return SHOOTER_LOADER_ONE_RAD_S * (fp32)SHOOTER_LOADER_DIRECTION;
-    if(mode == Shoot_Keep && Shooter_Control.fric_ready)
-        return Shooter_Control.heat_limited_loader_rad_s * (fp32)SHOOTER_LOADER_DIRECTION;
-    return 0.0f;
+    return Shooter_Control.heat_limited_loader_rad_s * (fp32)SHOOTER_LOADER_DIRECTION;
 }
 
-/* 按目标速度推进位置速度模式的位置目标，避免目标与实际位置偏差过大。 */
+/*单发直接发固定终点；连发及退让沿用参考的起点加速度乘时间*/
 static void shooter_loader_motion(const shooter_frame_t *frame, fp32 velocity_rad_s)
 {
+    const uint32_t now = HAL_GetTick(); // 本周期位置积分时刻，ms
+
     Shooter_Control.loader_velocity_rad_s = velocity_rad_s;
-    Shooter_Control.loader_target_rad +=
-        velocity_rad_s * ((fp32)SHOOTER_LOADER_PERIOD_MS * 0.001f);
-    if(!isfinite(Shooter_Control.loader_target_rad) ||
-       fabsf(Shooter_Control.loader_target_rad - frame->loader_position_rad) > SHOOTER_LOADER_MARGIN_RAD)
+    if(velocity_rad_s == 0.0f)
     {
-        Shooter_Control.loader_target_rad = frame->loader_position_rad;
-    }
-}
-
-/* 检查持续低速并执行有限次数退让，超限锁定故障。 */
-static void shooter_update_jam(shooter_frame_t *frame)
-{
-    const fp32 feed = Shooter_Control.loader_velocity_rad_s * (fp32)SHOOTER_LOADER_DIRECTION; // 供弹方向为正
-
-    if(feed <= SHOOTER_JAM_SPEED_RAD_S || shooter_state.reverse_ticks != 0u)
-    {
-        shooter_state.jam_grace_ticks = 0u;
+        if(shooter_state.moving)
+            Shooter_Control.loader_target_rad = frame->loader_position_rad;
+        shooter_state.moving = 0u;
+        shooter_state.motion_valid = 0u;
         shooter_state.jam_ticks = 0u;
+        shooter_state.jam_grace_ticks = 0u;
         return;
     }
-    /* 刚开始供弹时先留出加速时间，避免把启动过程判成卡弹。 */
+    shooter_state.moving = 1u;
+    if(shooter_state.one_active && shooter_state.reverse_ticks == 0u)
+    {
+        Shooter_Control.loader_target_rad = shooter_state.one_target_rad;
+        shooter_state.motion_valid = 0u;
+        return;
+    }
+    if(!shooter_state.motion_valid)
+    {
+        shooter_state.motion_anchor_rad = frame->loader_position_rad;
+        shooter_state.motion_tick = now;
+        shooter_state.motion_velocity = velocity_rad_s;
+        shooter_state.motion_valid = 1u;
+    }
+    else if(velocity_rad_s != shooter_state.motion_velocity)
+    {
+        /*热量限制改变速度时，从上一目标衔接，避免整段历史被新速度重算*/
+        shooter_state.motion_anchor_rad = Shooter_Control.loader_target_rad;
+        shooter_state.motion_tick = now;
+        shooter_state.motion_velocity = velocity_rad_s;
+    }
+    Shooter_Control.loader_target_rad = shooter_state.motion_anchor_rad +
+        velocity_rad_s * (fp32)(now - shooter_state.motion_tick) * 0.001f;
+}
+
+/*参考卡弹逻辑：200 ms宽限、低速持续500 ms、退让500 ms再恢复*/
+static void shooter_update_jam(shooter_frame_t *frame)
+{
+    if(shooter_state.reverse_ticks != 0u)
+    {
+        if(--shooter_state.reverse_ticks == 0u)
+        {
+            shooter_state.motion_valid = 0u;
+            shooter_state.jam_grace_ticks = 0u;
+            shooter_state.jam_ticks = 0u;
+        }
+        return;
+    }
+    if(Shooter_Control.loader_velocity_rad_s * (fp32)SHOOTER_LOADER_DIRECTION <= 0.0f)
+        return;
     if(shooter_state.jam_grace_ticks < SHOOTER_JAM_GRACE_TICKS)
     {
         shooter_state.jam_grace_ticks++;
-        shooter_state.jam_ticks = 0u;
         return;
     }
     if(fabsf(frame->loader.DM_speed_rad_s) >= SHOOTER_JAM_SPEED_RAD_S)
@@ -821,56 +903,46 @@ static void shooter_update_jam(shooter_frame_t *frame)
         shooter_state.jam_ticks = 0u;
         return;
     }
-    if(++shooter_state.jam_ticks < SHOOTER_JAM_CONFIRM_TICKS)
-        return;
-
-    shooter_state.jam_ticks = 0u;
-    if(shooter_state.jam_retries >= SHOOTER_MAX_JAM_RETRIES)
+    if(++shooter_state.jam_ticks >= SHOOTER_JAM_CONFIRM_TICKS)
     {
-        Shooter_Control.fault = 2u;
-        shooter_cancel_motion(frame->control.single_shot_seq);
-        Shooter_Control.loader_velocity_rad_s = 0.0f;
-        return;
+        shooter_state.reverse_ticks = SHOOTER_REVERSE_TICKS;
+        shooter_state.jam_ticks = 0u;
+        shooter_state.one_settle = 0u;
+        shooter_state.motion_valid = 0u;
     }
-    shooter_state.jam_retries++;
-    shooter_state.reverse_ticks = SHOOTER_REVERSE_TICKS;
-    /* 卡弹期间实际位置几乎不动，从当前反馈位置继续退让，避免目标长时间漂移。 */
-    Shooter_Control.loader_target_rad = frame->loader_position_rad;
 }
 
 /* 根据当前许可推进拨弹请求和卡弹状态。 */
 static void shooter_update_loader(shooter_frame_t *frame)
 {
-    if(frame->enabled == 0u)
+    if(frame->loader.ERR >= 8u || !isfinite(frame->loader.DM_ecd) ||
+       !isfinite(frame->loader.DM_speed_rad_s))
+        shooter_home_fail();
+    if(!frame->enabled || !frame->heat_can_fire || !frame->auto_permitted || Shooter_Control.fault != 0u)
     {
-        shooter_stop(&frame->control);
-        if(Shooter_Control.loader_home_done != 0u)
-            shooter_loader_motion(frame, 0.0f);
+        shooter_stop(frame);
+        shooter_state.last_mode = frame->control.Shoot_mode;
         return;
     }
-    if(!frame->heat_can_fire || !frame->auto_permitted)
-    {
-        shooter_cancel_motion(frame->control.single_shot_seq);
-        if(Shooter_Control.loader_home_done != 0u)
-            shooter_loader_motion(frame, 0.0f);
-        return;
-    }
-    if(Shooter_Control.fault != 0u || Shooter_Control.loader_home_done == 0u)
-        return; /* 故障或回零未完成时由回零状态机保持目标 */
     shooter_accept_request(frame);
-    shooter_update_single(frame->one_fric_ready);
+    if(shooter_state.wait_trigger)
+    {
+        shooter_loader_motion(frame, 0.0f);
+        return;
+    }
+    shooter_update_single(frame);
     shooter_loader_motion(frame, shooter_loader_velocity(frame->control.Shoot_mode));
     shooter_update_jam(frame);
 }
 
-/* 计算两侧摩擦轮的限幅电流指令。 */
+/*计算摩擦轮限幅电流，退出发射档后以零转速闭环制动*/
 static void shooter_calc_current(const shooter_frame_t *frame)
 {
-    Shooter_Control.right_current = frame->enabled ? PID_calc(&Shooter_Control.right_fric_pid,
+    Shooter_Control.right_current = frame->fric_control ? PID_calc(&Shooter_Control.right_fric_pid,
                                                               frame->right.speed_rpm, -frame->fric_target)
                                                    : 0.0f;
     Shooter_Control.left_current =
-        frame->enabled ? PID_calc(&Shooter_Control.left_fric_pid, frame->left.speed_rpm, frame->fric_target)
+        frame->fric_control ? PID_calc(&Shooter_Control.left_fric_pid, frame->left.speed_rpm, frame->fric_target)
                        : 0.0f;
 }
 
@@ -878,20 +950,34 @@ static void shooter_calc_current(const shooter_frame_t *frame)
 static void shooter_send_output(const shooter_frame_t *frame)
 {
     Shooter_Control.loader_busy =
-        shooter_state.one_active || shooter_state.pending || shooter_state.reverse_ticks > 0u;
+        shooter_state.one_active || shooter_state.reverse_ticks > 0u;
     BTB_Message.fric_state = frame->fric_target > 0.0f;
     BTB_Message.Fire_Control =
+        loader_home.state == LOADER_HOME_RUN &&
         Shooter_Control.loader_velocity_rad_s * (fp32)SHOOTER_LOADER_DIRECTION > 0.0f;
-    CAN_cmd_friction(&hfdcan2, (int16_t)Shooter_Control.right_current, (int16_t)Shooter_Control.left_current);
+    /*正常停发时发送制动电流，安全档或反馈失效时直接清零*/
+    if(frame->fric_control == 0u)
+        CAN_cmd_friction(&hfdcan2, 0, 0);
+    else
+        CAN_cmd_friction(&hfdcan2, (int16_t)Shooter_Control.right_current, (int16_t)Shooter_Control.left_current);
 
-    if(frame->online == 0u || frame->control.Control_type != Control_Mode)
+    if(frame->control.Control_type != Control_Mode || !MainControl_IsOnline() ||
+       (BTB_RefereeIsValid() && BTB_Message.HP_state == 0u))
     {
-        /* 安全模式或反馈掉线时确保拨弹电机处于失能状态。 */
-        CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_LOADER_ID);
+        if(loader_home.enabled)
+            CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_LOADER_TX_ID);
+        loader_home.enabled = 0u;
         return;
     }
-    if(loader_home.state == LOADER_HOME_FAIL || !isfinite(Shooter_Control.loader_target_rad))
+    if(loader_home.state == LOADER_HOME_WAIT || loader_home.state == LOADER_HOME_START ||
+       loader_home.state == LOADER_HOME_FAIL || !loader_home.enabled)
         return;
+    if(!frame->loader_online)
+    {
+        CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_LOADER_TX_ID);
+        loader_home.enabled = 0u;
+        return;
+    }
     CAN_cmd_dm_pos_speed(&hfdcan1, CAN1_DM_LOADER_TX_ID, Shooter_Control.loader_target_rad,
                          fmaxf(fabsf(Shooter_Control.loader_velocity_rad_s), SHOOTER_HOME_STOP_RAD_S));
 }

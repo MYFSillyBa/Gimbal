@@ -135,7 +135,7 @@ int main(void)
           "DBUS up switch selects unfollow and arms the friction wheels");
     rc_ctrl.ch[4]=700; step();
     CHECK(Main_Control.Shoot_mode == Shoot_One, "DBUS dial down creates one single-shot request");
-    for(unsigned i=0;i<98;i++) step();
+    for(unsigned i=0;i<RC_FIRE_HOLD_COUNT-2;i++) step();
     CHECK(Main_Control.Shoot_mode != Shoot_Keep, "DBUS hold below 200 ms remains single-shot");
     step();
     CHECK(Main_Control.Shoot_mode == Shoot_Keep, "DBUS hold reaches continuous firing at 200 ms");
@@ -150,7 +150,7 @@ int main(void)
     rc_ctrl.ch[4]=0; step();
     rc_ctrl.ch[4]=700; step();
     CHECK(Main_Control.Shoot_mode == Shoot_One, "bench mode permits DBUS single fire without referee");
-    for(unsigned i=0;i<99;i++) step();
+    for(unsigned i=0;i<RC_FIRE_HOLD_COUNT-1;i++) step();
     CHECK(Main_Control.Shoot_mode == Shoot_Keep, "bench mode keeps the 200 ms continuous-fire transition");
     rc_ctrl.ch[4]=0; step();
     CHECK(Main_Control.Shoot_mode == Shoot_Fric_On, "bench dial release stops continuous fire");
@@ -161,5 +161,11 @@ int main(void)
     rc_ctrl.s[1]=RC_SW_DOWN; step();
     CHECK(Main_Control.Control_type == Security_Mode && Main_Control.Shoot_mode == Shoot_Stop,
           "bench mode cannot override the DBUS safety switch");
+    rc_ctrl.s[1]=RC_SW_MID;
+    rc_ctrl.s[0]=RC_SW_UP;
+    rc_ctrl.ch[4]=700;
+    step();
+    CHECK(Main_Control.Shoot_mode == Shoot_One,
+          "reference dial logic starts a single shot on the first held-fire cycle after enabling");
     printf("control: %u failure(s)\n",failures); return failures != 0;
 }

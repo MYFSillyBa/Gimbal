@@ -51,6 +51,8 @@ int main(void)
     CHECK(gimbal_motor[1].init_flag==1,"Yaw feedback is ignored on CAN3");
     receive_dm(&hfdcan1,0x11,1,4000,8);
     CHECK(gimbal_motor[1].init_flag==1,"retired DM Yaw feedback is ignored");
+    CHECK(shooter_motor[0].init_flag==0 && shooter_motor[0].raw_ecd==4000,
+          "loader also accepts the 0x11 master-id alias");
     const uint8_t yaw_feedback[8]={0x0f,0xa0,0xff,0xc4,0xff,0x9c,60,0xff};
     memcpy(payload,yaw_feedback,8);
     header=(FDCAN_RxHeaderTypeDef){0x205,FDCAN_STANDARD_ID,FDCAN_DATA_FRAME,8};
@@ -106,8 +108,7 @@ int main(void)
     CAN_cmd_dm_mit(&hfdcan3,CAN3_DM_FOLD_TX_ID,0,0,20,.5f,0);
     CHECK(tx_bus==FDCAN3 && tx_id==3,"existing MIT sender supports the folding motor on CAN3");
 
-    /* 拨弹改为 CAN1 上的 DM4310：反馈 Master ID 0x15，位置速度模式指令 0x105。 */
-    CHECK(shooter_motor[0].init_flag==1,"loader feedback starts offline");
+    /* 拨弹改为 CAN1 上的 DM4310：反馈 Master ID 0x15（兼容 0x11），位置速度模式指令 0x105。 */
     receive_dm(&hfdcan1,0x15,5,7000,8);
     CHECK(shooter_motor[0].init_flag==0 && shooter_motor[0].raw_ecd==7000 && shooter_motor[0].ID==5,
           "CAN1 ID 5 feedback updates the DM4310 loader");

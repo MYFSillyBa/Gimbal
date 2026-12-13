@@ -63,7 +63,7 @@ static uint8_t rc_frame_is_valid(const uint8_t *sbus_buf)
     if (ch1 < RC_CH_VALUE_MIN || ch1 > RC_CH_VALUE_MAX) return 0u;
     if (ch2 < RC_CH_VALUE_MIN || ch2 > RC_CH_VALUE_MAX) return 0u;
     if (ch3 < RC_CH_VALUE_MIN || ch3 > RC_CH_VALUE_MAX) return 0u;
-    if (ch4 < RC_CH_VALUE_MIN || ch4 > RC_CH_VALUE_MAX) return 0u;
+    if(ch4 > 0x07FFu) return 0u; /*拨轮按11位范围校验，避免端点超出摇杆范围时整帧被丢弃*/
 
     if (!switch_is_up(s0) && !switch_is_mid(s0) && !switch_is_down(s0)) return 0u;
     if (!switch_is_up(s1) && !switch_is_mid(s1) && !switch_is_down(s1)) return 0u;
