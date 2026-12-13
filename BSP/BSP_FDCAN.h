@@ -159,6 +159,9 @@ void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
 void CAN_cmd_yaw(FDCAN_HandleTypeDef *hfdcan, int16_t voltage); /*GM6020 ID1电压指令，限幅±25000*/
 void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
 void CAN_cmd_dm_clear_error(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
+void CAN_read_loader_position(void); /*读取拨弹电机0x50完整位置，保留电机原有零点*/
+void CAN_retry_loader_position(void); /*重发本次位置查询，不清除已收到的应答*/
+uint8_t CAN_get_loader_position(fp32 *position); /*本次完整位置和新普通反馈均已到达时返回1，单位rad*/
 /* 位置速度模式：目标位置 rad 与正值速度上限 rad/s，帧 ID 为 0x100+电机ID。 */
 void CAN_cmd_dm_pos_speed(FDCAN_HandleTypeDef *hfdcan, uint32_t id, fp32 position, fp32 speed);
 void CAN_cmd_dm_mit_current(FDCAN_HandleTypeDef *hfdcan, uint32_t id, fp32 torque);

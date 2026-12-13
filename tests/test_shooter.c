@@ -14,6 +14,8 @@ static uint8_t follow_target=1u; /*模拟电机能否跟随位置目标*/
 static uint8_t wrapped_feedback; /*模拟电机保留完整位置，但普通反馈按25rad回绕*/
 static fp32 real_position; /*电机内部完整位置，STM32复位时仍保留，rad*/
 static fp32 read_position; /*电机寄存器查询返回的位置，rad*/
+static unsigned position_reads; /*完整位置查询次数*/
+static unsigned dropped_reads; /*模拟完整位置应答丢失次数*/
 static uint8_t read_ready; /*完整位置应答已经到达*/
 static uint8_t command_valid; /*已收到位置指令*/
 motor_measure_t shooter_motor[3];
@@ -39,7 +41,7 @@ void CAN_cmd_dm_pos_speed(FDCAN_HandleTypeDef *h,uint32_t id,float p,float v)
     loader_target=p; loader_speed_limit=v; command_valid=1u;
 }
 void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id)
-{ (void)h; if(id != CAN1_DM_LOADER_TX_ID) { printf("FAIL: position-speed enable id 0x%lX\n",(unsigned long)id); failures++; } loader_enable++; shooter_motor[0].ERR=1u; }
+{ (void)h; if(id != CAN1_DM_LOADER_TX_ID) { printf("FAIL: position-speed enable id 0x%lX\n",(unsigned long)id); failures++; } loader_enable++; shooter_motor[0].ERR=1u; shooter_motor[0].init_flag=0u; }
 void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id)
 { (void)h; if(id != CAN1_DM_LOADER_TX_ID) { printf("FAIL: position-speed disable id 0x%lX\n",(unsigned long)id); failures++; } loader_disable++; shooter_motor[0].ERR=0u; command_valid=0u; }
 void CAN_cmd_friction(FDCAN_HandleTypeDef *h,int16_t r,int16_t l)
@@ -47,8 +49,17 @@ void CAN_cmd_friction(FDCAN_HandleTypeDef *h,int16_t r,int16_t l)
 void Vofa_Send4Float(float a,float b,float c,float d) {}
 void CAN_read_loader_position(void)
 {
+    read_ready=0u;
+    CAN_retry_loader_position();
+}
+void CAN_retry_loader_position(void)
+{
+    position_reads++;
+    CAN_cmd_dm_disable(&hfdcan1,CAN1_DM_LOADER_TX_ID); /*模拟新查询同时请求一次普通反馈*/
+    shooter_motor[0].init_flag=0u;
     read_position=wrapped_feedback?real_position:shooter_motor[0].DM_ecd;
-    read_ready=1u;
+    read_ready=dropped_reads==0u;
+    if(dropped_reads!=0u) dropped_reads--;
 }
 uint8_t CAN_get_loader_position(fp32 *position)
 {
@@ -97,6 +108,9 @@ static void prepare_loader_run(void)
     Shooter_Init();
     loader_home.state=LOADER_HOME_RUN;
     loader_home.enabled=1u;
+    loader_position_valid=1u; /*已完成完整位置同步的运行环境*/
+    loader_last_raw_rad=0.0f;
+    loader_last_pos_tick=tick;
     Shooter_Control.loader_home_done=1u;
     shooter_motor[0].ERR=1u;
 }
@@ -169,7 +183,7 @@ static void test_loader_stop_edges(void)
     Main_Control.Control_type=Control_Mode;
     Main_Control.single_shot_seq++;
     Main_Control.Shoot_mode=Shoot_One; /*模拟未松拨轮时主控恢复产生的首周期单发*/
-    step_n(2); /*使能后等待下一帧反馈，再开始回正*/
+    step_n(4); /*完整位置与普通反馈同步后，再使能并回正*/
     CHECK(!Shooter_Control.loader_busy && Shooter_Control.loader_home_active && fabsf(loader_target-stopped)<0.0001f,
           "safety recovery consumes the stale request and starts tooth alignment");
     Main_Control.Shoot_mode=Shoot_Fric_On;
@@ -349,7 +363,7 @@ static void test_tooth_and_rehome(void)
     shooter_motor[0].DM_ecd=0.21f;
     step_n(1);
     Main_Control.Control_type=Control_Mode;
-    step_n(2); /*使能反馈确认后才下发回正位置*/
+    step_n(4); /*本次位置同步及使能反馈确认后，再下发回正位置*/
     CHECK(Shooter_Control.loader_home_active && !Shooter_Control.loader_home_done &&
           fabsf(loader_target)<0.0001f,
           "exiting safety aligns to the nearest tooth even when firing remains closed");
@@ -365,7 +379,7 @@ static void test_tooth_and_rehome(void)
     shooter_motor[0].DM_ecd=0.7f;
     step_n(1);
     Main_Control.Control_type=Control_Mode;
-    step_n(2); /*使能反馈确认后才下发回正位置*/
+    step_n(4); /*本次位置同步及使能反馈确认后，再下发回正位置*/
     CHECK(Shooter_Control.loader_home_active && fabsf(loader_target-SHOOTER_LOADER_SLOT_RAD)<0.0001f,
           "the next safety exit also chooses the nearest tooth");
     step_n(300);
@@ -474,6 +488,206 @@ static void test_warm_restart(void)
     CHECK(fabsf(real_position-goal)<0.001f && fabsf(Shooter_Control.loader_position_rad-real_position)<0.001f,
           "motor and software use the same complete position after restart");
     CHECK(!loader_home.enabled,"closed fire mode disables again after warm alignment");
+    wrapped_feedback=0u;
+}
+
+/*安全档停留超过反馈超时后，完整位置必须在每次退出时重新建立*/
+static void test_safety_offline_sync(void)
+{
+    unsigned queries_before; /*退出安全前的完整位置查询次数*/
+    fp32 start; /*本次退出安全时的实际位置，rad*/
+    fp32 travel; /*回正期间实际偏移的最大值，rad*/
+    fp32 goal; /*实际坐标中的最近齿位，rad*/
+
+    prepare_loader_run();
+    wrapped_feedback=1u;
+    real_position=56.596f;
+    shooter_motor[0].DM_ecd=6.596f;
+    Shooter_Control.loader_position_rad=real_position;
+    loader_last_raw_rad=shooter_motor[0].DM_ecd;
+    loader_last_pos_tick=tick;
+    loader_position_valid=1u;
+    follow_target=1u;
+    Main_Control.Shoot_mode=Shoot_Stop;
+    Main_Control.Control_type=Security_Mode;
+    step_n(1);
+    for(unsigned attempt=0u;attempt<2u;attempt++) /*连续两次安全档长时间失去普通反馈*/
+    {
+        shooter_motor[0].init_flag=1u;
+        step_n(300);
+        CHECK(loader_position_valid==0u,"test reproduces the offline invalid position shown in debugger");
+        real_position+=0.13f; /*失能期间机构位置发生变化*/
+        start=real_position;
+        queries_before=position_reads;
+        travel=0.0f;
+        Main_Control.Control_type=Control_Mode;
+        for(unsigned i=0u;i<1000u;i++) /*覆盖同步、回正及结束后的空闲期*/
+        {
+            step_n(1);
+            travel=fmaxf(travel,fabsf(real_position-start));
+        }
+        goal=roundf(start/SHOOTER_LOADER_SLOT_RAD)*SHOOTER_LOADER_SLOT_RAD;
+        CHECK(position_reads>queries_before,"every safety exit requests a fresh complete position");
+        CHECK(Shooter_Control.loader_home_done && Shooter_Control.fault==0u,
+              "offline recovery can complete alignment without a latched failure");
+        CHECK(travel<=SHOOTER_LOADER_SLOT_RAD*0.5f+0.001f && fabsf(real_position-goal)<0.001f,
+              "safety exit after feedback timeout still moves at most half a tooth");
+        CHECK(fabsf(Shooter_Control.loader_position_rad-real_position)<0.001f,
+              "complete position is not overwritten by the wrapped feedback after recovery");
+        Main_Control.Control_type=Security_Mode;
+        step_n(1);
+    }
+    wrapped_feedback=0u;
+
+    /*完整位置应答先到而普通反馈仍离线时，不能先建立马上又失效的基准*/
+    prepare_loader_run();
+    loader_home.state=LOADER_HOME_SYNC;
+    loader_home.enabled=0u;
+    shooter_motor[0].init_flag=1u;
+    read_position=56.596f;
+    read_ready=1u;
+    step_n(1);
+    CHECK(loader_home.state==LOADER_HOME_SYNC && !loader_position_valid,
+          "position sync waits until ordinary feedback is refreshed too");
+    shooter_motor[0].init_flag=0u;
+    shooter_motor[0].DM_ecd=6.596f;
+    step_n(1);
+    CHECK(loader_home.state==LOADER_HOME_START && fabsf(Shooter_Control.loader_position_rad-56.596f)<0.001f,
+          "fresh normal feedback and complete position establish one coherent origin");
+    {
+        shooter_frame_t stale_frame={0}; /*本周期稍早读取、此时已经过时的普通反馈快照*/
+
+        prepare_loader_run();
+        loader_home.state=LOADER_HOME_SYNC;
+        loader_home.enabled=0u;
+        read_position=56.596f;
+        read_ready=1u;
+        shooter_motor[0].DM_ecd=6.596f;
+        stale_frame.control=Main_Control;
+        stale_frame.loader.DM_ecd=1.0f;
+        shooter_loader_home(&stale_frame);
+        CHECK(fabsf(loader_last_raw_rad-6.596f)<0.001f,
+              "sync anchors from the latest live feedback rather than an earlier frame snapshot");
+        step_n(1);
+        CHECK(fabsf(Shooter_Control.loader_position_rad-56.596f)<0.001f,
+              "the following normal feedback cannot inject a second stale-position jump");
+    }
+}
+
+/*复现查询丢帧、失败后切安全恢复，以及到齿位但还未停稳*/
+static void test_query_retry_and_settle(void)
+{
+    unsigned reads_before; /*本轮位置查询起始次数*/
+    shooter_frame_t frame={0}; /*直接验证完成判定的反馈快照*/
+
+    prepare_loader_run();
+    Main_Control.Control_type=Security_Mode;
+    Main_Control.Shoot_mode=Shoot_Stop;
+    step_n(1u);
+    dropped_reads=1u;
+    reads_before=position_reads;
+    Main_Control.Control_type=Control_Mode;
+    follow_target=1u;
+    step_n(400u);
+    CHECK(position_reads>=reads_before+2u && Shooter_Control.loader_home_done && Shooter_Control.fault==0u,
+          "a lost first position reply is retried within the existing synchronization window");
+
+    prepare_loader_run();
+    Main_Control.Control_type=Security_Mode;
+    Main_Control.Shoot_mode=Shoot_Stop;
+    step_n(1u);
+    dropped_reads=20u;
+    Main_Control.Control_type=Control_Mode;
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    step_n(SHOOTER_ENABLE_WAIT_TICKS+3u);
+    CHECK(loader_home.state==LOADER_HOME_FAIL && Shooter_Control.fault==4u,
+          "unanswered queries still terminate the synchronization attempt");
+    shooter_motor[0].init_flag=1u;
+    step_n(2u);
+    CHECK(Shooter_Control.fault==4u,
+          "offline detection does not overwrite the original alignment failure");
+    Main_Control.Control_type=Security_Mode;
+    step_n(1u);
+    dropped_reads=0u;
+    follow_target=1u;
+    Main_Control.Control_type=Control_Mode;
+    step_n(400u);
+    CHECK(loader_home.state==LOADER_HOME_RUN && Shooter_Control.loader_home_done && Shooter_Control.fault==0u,
+          "the next safety exit can synchronize and align after a failed attempt");
+
+    prepare_loader_run();
+    wrapped_feedback=1u;
+    real_position=56.596f;
+    shooter_motor[0].DM_ecd=6.596f;
+    Shooter_Control.loader_position_rad=real_position;
+    Shooter_Control.loader_target_rad=real_position;
+    loader_last_raw_rad=shooter_motor[0].DM_ecd;
+    loader_last_pos_tick=tick;
+    loader_position_valid=1u;
+    Main_Control.Shoot_mode=Shoot_Fric_On;
+    shooter_motor[0].init_flag=1u;
+    reads_before=position_reads;
+    step_n(1u);
+    follow_target=1u;
+    step_n(400u);
+    CHECK(position_reads>reads_before && Shooter_Control.loader_home_done &&
+          fabsf(real_position-56.596f)<=SHOOTER_LOADER_SLOT_RAD*0.5f+0.001f &&
+          fabsf(Shooter_Control.loader_position_rad-real_position)<0.001f,
+          "runtime feedback loss reestablishes complete position before enabling a wrapped-coordinate target");
+    wrapped_feedback=0u;
+
+    prepare_loader_run();
+    shooter_state.last_mode=Shoot_Keep;
+    frame.control=Main_Control;
+    frame.loader_position_rad=SHOOTER_LOADER_SLOT_RAD;
+    frame.loader.DM_speed_rad_s=2.0f;
+    shooter_accept_request(&frame);
+    shooter_update_single(&frame);
+    CHECK(shooter_state.one_active,"tooth completion waits while the disk is still moving");
+    frame.loader.DM_speed_rad_s=0.0f;
+    shooter_update_single(&frame);
+    CHECK(!shooter_state.one_active,"tooth completion ends immediately once arrived and stopped");
+}
+
+/*重复安全切换、失能手拨和查询丢帧，回正目标仍须在最近半齿内*/
+static void test_repeated_safety_alignment(void)
+{
+    fp32 start; /*本轮手拨完成后的完整位置，rad*/
+    fp32 travel; /*本轮回正的最大位移，rad*/
+    fp32 goal; /*本轮最近齿位的完整坐标，rad*/
+
+    prepare_loader_run();
+    wrapped_feedback=1u;
+    real_position=-145.566f;
+    shooter_motor[0].DM_ecd=4.434f;
+    Shooter_Control.loader_position_rad=real_position;
+    Shooter_Control.loader_target_rad=real_position;
+    loader_last_raw_rad=shooter_motor[0].DM_ecd;
+    follow_target=1u;
+    Main_Control.Shoot_mode=Shoot_Stop;
+    for(unsigned attempt=0u;attempt<12u;attempt++) /*重复切换次数*/
+    {
+        Main_Control.Control_type=Security_Mode;
+        step_n(1u);
+        shooter_motor[0].init_flag=1u;
+        step_n(110u);
+        real_position+=(attempt&1u)?-0.37f:0.83f;
+        start=real_position;
+        travel=0.0f;
+        dropped_reads=(attempt%3u)==0u?1u:0u;
+        Main_Control.Control_type=Control_Mode;
+        for(unsigned i=0u;i<600u;i++) /*覆盖查询重发、回正和保持结束*/
+        {
+            step_n(1u);
+            travel=fmaxf(travel,fabsf(real_position-start));
+        }
+        goal=roundf(start/SHOOTER_LOADER_SLOT_RAD)*SHOOTER_LOADER_SLOT_RAD;
+        CHECK(loader_home.state==LOADER_HOME_RUN && Shooter_Control.loader_home_done &&
+              Shooter_Control.fault==0u && !loader_home.enabled,
+              "repeated safety exits remain recoverable after manual displacement and dropped replies");
+        CHECK(travel<=SHOOTER_LOADER_SLOT_RAD*0.5f+0.001f && fabsf(real_position-goal)<0.001f,
+              "each repeated exit aligns within half a tooth instead of chasing a wrapped coordinate");
+    }
     wrapped_feedback=0u;
 }
 
@@ -640,12 +854,16 @@ int main(void)
     step_n(1);
     Main_Control.Control_type=Control_Mode;
     step_n(500);
-    CHECK(loader_enable==enables_before && Shooter_Control.fault==4u,"mode changes do not restart failed homing");
+    CHECK(loader_enable>enables_before && loader_home.state!=LOADER_HOME_FAIL && Shooter_Control.fault==0u,
+          "a fresh safety exit restarts failed alignment instead of permanently latching it");
     test_loader_stop_edges();
     test_loader_off_and_single();
     test_tooth_and_rehome();
     test_rapid_single();
     test_warm_restart();
+    test_safety_offline_sync();
+    test_query_retry_and_settle();
+    test_repeated_safety_alignment();
     printf("shooter: %u failure(s)\n",failures);
     return failures!=0u;
 }

@@ -11,6 +11,7 @@
 
 static unsigned failures; /*完整发射链路的失败数*/
 static uint32_t tick; /*模拟控制周期时刻，ms*/
+static uint8_t loader_feedback_available=1u; /*模拟电机能否返回查询和普通反馈*/
 static fp32 loader_read_position; /*模拟完整位置寄存器查询应答*/
 static unsigned home_starts; /*实际进入回零运动的次数*/
 static int16_t right_command, left_command; /*捕获的摩擦轮电流指令*/
@@ -27,8 +28,20 @@ void vTaskDelayUntil(TickType_t *t,TickType_t n) {}
 void BSP_USART_DBUS_Init(uint32_t *a,uint32_t *b,uint32_t n) {}
 void BSP_USART_VT03_Init(uint32_t *a,uint32_t *b,uint32_t n) {}
 void Vofa_Send4Float(float a,float b,float c,float d) {}
-void CAN_read_loader_position(void) { loader_read_position=shooter_motor[0].DM_ecd; }
-uint8_t CAN_get_loader_position(fp32 *position) { *position=loader_read_position; return 1u; }
+void CAN_read_loader_position(void)
+{
+    CAN_retry_loader_position();
+}
+void CAN_retry_loader_position(void)
+{
+    CAN_cmd_dm_disable(&hfdcan1,CAN1_DM_LOADER_TX_ID);
+    if(loader_feedback_available)
+    {
+        shooter_motor[0].init_flag=0u;
+        loader_read_position=shooter_motor[0].DM_ecd;
+    }
+}
+uint8_t CAN_get_loader_position(fp32 *position) { *position=loader_read_position; return loader_feedback_available; }
 uint8_t BTB_RefereeIsValid(void) { return 0u; }
 uint8_t Gimbal_AutoFireReady(void) { return 0u; }
 uint8_t PC_target_available(void) { return 0u; }
@@ -188,6 +201,7 @@ int main(void)
           "three rapid raw DBUS presses execute all three teeth without busy-time loss");
 
     shooter_motor[0].init_flag=1u;
+    loader_feedback_available=0u;
     drive(700,RC_SW_UP,RC_SW_MID,10);
     CHECK(Shooter_Control.fault==3u && Shooter_Control.loader_velocity_rad_s==0.0f,"loader feedback loss stops feeding");
     CHECK(Shooter_Control.right_fric_pid.set==-6500.0f && Shooter_Control.left_fric_pid.set==6500.0f,

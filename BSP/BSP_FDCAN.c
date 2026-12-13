@@ -1,5 +1,14 @@
 #include "BSP_FDCAN.h"
 #include <math.h>
+#include <string.h>
+
+static volatile fp32 loader_full_position; // 拨弹电机0x50寄存器的完整位置，rad
+static volatile uint8_t loader_position_ready; // 本次完整位置查询已收到应答
+static volatile uint8_t loader_feedback_ready; // 本次查询后已收到新的普通位置反馈
+static volatile HAL_StatusTypeDef loader_read_tx_status; // 完整位置查询入队结果，HAL_OK为成功入队
+static volatile uint32_t loader_read_rx_id; // 最近收到的位置查询报文CAN ID
+static volatile uint32_t loader_read_rx_count; // 本次查询后收到的位置查询报文数量
+static volatile uint8_t loader_read_rx_data[8]; // 最近收到的位置查询报文原始数据
 
 extern FDCAN_HandleTypeDef hfdcan1;
 extern FDCAN_HandleTypeDef hfdcan2;
@@ -11,7 +20,7 @@ static void btb_heart_beat(void *btb);
 static void btb_clear_cnt(void *btb);
 static void get_motor_measure_dji(motor_measure_t *motor, const uint8_t data[8]);
 static void get_motor_measure_dm(motor_measure_t *motor, const uint8_t data[8]);
-static void fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, const uint8_t data[8]);
+static HAL_StatusTypeDef fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, const uint8_t data[8]);
 
 motor_measure_t gimbal_motor[3] = {
     /* No feedback has arrived at boot, so keep the gimbal inhibited until it does. */
@@ -215,6 +224,26 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
             rx_header.DataLength != FDCAN_DLC_BYTES_8) continue;
 
         if (hfdcan->Instance == FDCAN1) {
+            /*参数报文按电机ID和寄存器识别，不依赖普通反馈的Master ID*/
+            if(rx_data[0] == CAN1_DM_LOADER_ID && rx_data[1] == 0u &&
+               rx_data[2] == 0x33u && rx_data[3] == 0x50u)
+            {
+                uint8_t i; // 原始应答字节序号
+
+                loader_read_rx_id = rx_header.Identifier;
+                for(i = 0u; i < 8u; i++)
+                    loader_read_rx_data[i] = rx_data[i];
+                loader_read_rx_count++;
+                if(rx_header.Identifier != 0x7FFu)
+                {
+                    fp32 position; // 电机完整位置浮点应答，rad
+
+                    memcpy(&position, &rx_data[4], sizeof(position));
+                    loader_full_position = position;
+                    loader_position_ready = 1u;
+                }
+                continue;
+            }
             if ((rx_header.Identifier == CAN1_BTB_RX_ID ||
                  rx_header.Identifier == CAN1_BTB_REFEREE_RX_ID) &&
                 (rx_header.IdType != FDCAN_STANDARD_ID ||
@@ -274,6 +303,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
             case CAN1_DM_LOADER_RX_ID_ALT:
                 get_motor_measure_dm_loader(&shooter_motor[0], rx_data);
                 motor_clear_cnt(&shooter_motor[0]);
+                loader_feedback_ready = 1u;
                 break;
 
             default:
@@ -315,7 +345,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
     HAL_FDCAN_ActivateNotification(hfdcan, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
 }
 
-static void fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, const uint8_t data[8])
+static HAL_StatusTypeDef fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, const uint8_t data[8])
 {
     FDCAN_TxHeaderTypeDef tx_header = hTxHeader;
     HAL_StatusTypeDef status;
@@ -329,6 +359,7 @@ static void fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, const uint8_t d
         g_fdcan_tx_error_count++;
         g_fdcan_tx_last_error_id = id;
     }
+    return status;
 }
 
 /*通过0x1FF首槽发送GM6020 ID1电压，其他槽清零*/
@@ -360,6 +391,37 @@ void CAN_cmd_dm_clear_error(FDCAN_HandleTypeDef *hfdcan, uint32_t id)
 {
     const uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB};
     fdcan_send(id, hfdcan, data);
+}
+
+/*参数读取使用0x7FF，目标为拨弹ID5，只读0x50当前位置*/
+void CAN_read_loader_position(void)
+{
+    uint8_t i; // 查询接收记录的字节序号
+
+    loader_position_ready = 0u;
+    loader_feedback_ready = 0u;
+    loader_read_rx_id = 0u;
+    loader_read_rx_count = 0u;
+    for(i = 0u; i < 8u; i++)
+        loader_read_rx_data[i] = 0u;
+    CAN_retry_loader_position();
+}
+
+/*同一次同步中重发查询，保留已经收到的位置或普通反馈*/
+void CAN_retry_loader_position(void)
+{
+    const uint8_t data[8] = {CAN1_DM_LOADER_ID, 0u, 0x33u, 0x50u, 0u, 0u, 0u, 0u}; // 完整位置读取报文
+
+    CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_LOADER_TX_ID); // 刷新失能状态的普通位置反馈
+    loader_read_tx_status = fdcan_send(0x7FFu, &hfdcan1, data);
+}
+
+uint8_t CAN_get_loader_position(fp32 *position)
+{
+    if(!loader_position_ready || !loader_feedback_ready)
+        return 0u;
+    *position = loader_full_position;
+    return 1u;
 }
 
 void CAN_cmd_dm_pos_speed(FDCAN_HandleTypeDef *hfdcan, uint32_t id, fp32 position, fp32 speed)
