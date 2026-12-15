@@ -65,9 +65,6 @@ static const fp32 SHOOTER_JAM_SPEED_RAD_S = 1.04719755f;      // 参考卡弹低
 
 /*固定参数与运行状态*/
 
-/* 主机回归测试据此启用完整发射状态机检查。 */
-#define SHOOTER_CONTROL_IMPLEMENTED 1
-
 /* 2 ms 控制周期下的计时次数及拨弹机构整数参数。 */
 enum
 {
@@ -110,7 +107,6 @@ typedef struct
     uint8_t enabled; // 遥控、回路在线和故障状态允许拨弹
     uint8_t heat_can_fire; // 当前热量允许拨弹
     uint8_t auto_permitted; // 自瞄状态允许拨弹
-    uint8_t one_fric_ready; // 摩擦轮瞬时达速标志，用于反馈显示
     fp32 loader_position_rad; // 解卷绕后的拨弹输出轴连续位置，rad
     fp32 fric_target; // 本周期摩擦轮目标转速绝对值（rpm）
 } shooter_frame_t;
@@ -187,7 +183,7 @@ static void shooter_home_fail(void);
 static void shooter_loader_enable(const shooter_frame_t *frame);
 static void shooter_loader_home(const shooter_frame_t *frame);
 static void shooter_update_permission(shooter_frame_t *frame);
-static void shooter_check_ready(shooter_frame_t *frame);
+static void shooter_check_ready(const shooter_frame_t *frame);
 static void shooter_stop(const shooter_frame_t *frame);
 static void shooter_accept_request(const shooter_frame_t *frame);
 static void shooter_finish_single(uint8_t shot_detected);
@@ -240,6 +236,23 @@ void Shooter_Init(void)
     CAN_cmd_dm_disable(&hfdcan1, CAN1_DM_LOADER_TX_ID);
 }
 
+/* 沿用调试器 Watch 的索引和单位，记录本周期控制结果。 */
+static inline __attribute__((always_inline)) void shooter_update_diag(const shooter_frame_t *frame)
+{
+    g_shooter_diag[0] = (int32_t)Shooter_Control.fault;
+    g_shooter_diag[1] = (int32_t)frame->loader_online;
+    g_shooter_diag[2] = (int32_t)loader_home.state;
+    g_shooter_diag[3] = (int32_t)frame->enabled;
+    g_shooter_diag[4] = (int32_t)frame->heat_can_fire;
+    g_shooter_diag[5] = (int32_t)frame->control.Shoot_mode;
+    g_shooter_diag[6] = (int32_t)(Shooter_Control.loader_velocity_rad_s * 1000.0f);
+    g_shooter_diag[7] = (int32_t)(frame->loader_position_rad * 1000.0f);
+    g_shooter_diag[8] = SHOOTER_BUILD_ID;
+    g_shooter_diag[9] = (int32_t)(frame->loader.DM_ecd * 1000.0f);
+    g_shooter_diag[10] = (int32_t)(frame->loader.DM_speed_rad_s * 1000.0f);
+    g_shooter_diag[11] = (int32_t)(Shooter_Control.loader_target_rad * 1000.0f);
+}
+
 /* 按反馈、回零、热量、许可、拨弹和输出顺序执行一次发射控制。 */
 void Shooter_Step(void)
 {
@@ -283,19 +296,7 @@ void Shooter_Step(void)
     }
     shooter_calc_current(&frame);
     shooter_send_output(&frame);
-
-    g_shooter_diag[0] = (int32_t)Shooter_Control.fault;
-    g_shooter_diag[1] = (int32_t)frame.loader_online;
-    g_shooter_diag[2] = (int32_t)loader_home.state;
-    g_shooter_diag[3] = (int32_t)frame.enabled;
-    g_shooter_diag[4] = (int32_t)frame.heat_can_fire;
-    g_shooter_diag[5] = (int32_t)frame.control.Shoot_mode;
-    g_shooter_diag[6] = (int32_t)(Shooter_Control.loader_velocity_rad_s * 1000.0f);
-    g_shooter_diag[7] = (int32_t)(frame.loader_position_rad * 1000.0f);
-    g_shooter_diag[8] = SHOOTER_BUILD_ID;
-    g_shooter_diag[9] = (int32_t)(frame.loader.DM_ecd * 1000.0f);
-    g_shooter_diag[10] = (int32_t)(frame.loader.DM_speed_rad_s * 1000.0f);
-    g_shooter_diag[11] = (int32_t)(Shooter_Control.loader_target_rad * 1000.0f);
+    shooter_update_diag(&frame);
 }
 
 /* 绑定发射电机并初始化速度环和转速初值。 */
@@ -814,12 +815,13 @@ static void shooter_update_permission(shooter_frame_t *frame)
 }
 
 /*更新摩擦轮瞬时达速状态，供反馈显示使用*/
-static void shooter_check_ready(shooter_frame_t *frame)
+static void shooter_check_ready(const shooter_frame_t *frame)
 {
-    int16_t threshold = (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm); // 摩擦轮达速判定阈值（rpm）
-    frame->one_fric_ready =
-        (uint8_t)(abs(frame->right.speed_rpm) >= threshold && abs(frame->left.speed_rpm) >= threshold);
-    Shooter_Control.fric_ready = (uint8_t)(frame->fric_target > 0.0f && frame->one_fric_ready != 0u);
+    const int16_t threshold = (int16_t)(SHOOTER_DROP_DETECT_GAIN * Shooter_Control.fric_target_rpm); // 摩擦轮达速判定阈值（rpm）
+    const uint8_t one_fric_ready =
+        (uint8_t)(abs(frame->right.speed_rpm) >= threshold && abs(frame->left.speed_rpm) >= threshold); // 本周期两侧均已达速
+
+    Shooter_Control.fric_ready = (uint8_t)(frame->fric_target > 0.0f && one_fric_ready != 0u);
 }
 
 /* 停止发射动作；明确停机后才清除掉线故障。 */
