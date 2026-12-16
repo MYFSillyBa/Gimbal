@@ -441,7 +441,7 @@ static void select_control_input(const RC_ctrl_t *dbus)
     }
 }
 
-/*沿用上赛季组合：DBUS两开关下档、拨轮上拨，向底盘发送一次100ms复位请求*/
+/*DBUS两开关下档、拨轮上拨，向底盘发送一次100ms复位请求*/
 static void update_reset_request(const RC_ctrl_t *dbus)
 {
     BTB_Message.reset_state = false;
