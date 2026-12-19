@@ -1,10 +1,13 @@
 #include "BSP_FDCAN.h"
 #include <math.h>
 #include <string.h>
+#include "FreeRTOS.h"
+#include "task.h"
 
 static volatile fp32 loader_full_position; // 拨弹电机0x50寄存器的完整位置，rad
 static volatile uint8_t loader_position_ready; // 本次完整位置查询已收到应答
 static volatile uint8_t loader_feedback_ready; // 本次查询后已收到新的普通位置反馈
+volatile uint32_t loader_feedback_sequence; // 实际接收的电机反馈序号
 static volatile HAL_StatusTypeDef loader_read_tx_status; // 完整位置查询入队结果，HAL_OK为成功入队
 static volatile uint32_t loader_read_rx_id; // 最近收到的位置查询报文CAN ID
 static volatile uint32_t loader_read_rx_count; // 本次查询后收到的位置查询报文数量
@@ -303,6 +306,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
             case CAN1_DM_LOADER_RX_ID_ALT:
                 get_motor_measure_dm_loader(&shooter_motor[0], rx_data);
                 motor_clear_cnt(&shooter_motor[0]);
+                loader_feedback_sequence++;
                 loader_feedback_ready = 1u;
                 break;
 
@@ -351,6 +355,8 @@ static HAL_StatusTypeDef fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, co
     HAL_StatusTypeDef status;
 
     tx_header.Identifier = id;
+    /* 多个控制任务共用发送队列，完整入队操作在同一临界区执行。 */
+    taskENTER_CRITICAL();
     status = HAL_FDCAN_AddMessageToTxFifoQ(hfdcan, &tx_header, (uint8_t *)data);
     g_fdcan_tx_last_status = status;
     if (status == HAL_OK) {
@@ -359,6 +365,7 @@ static HAL_StatusTypeDef fdcan_send(uint32_t id, FDCAN_HandleTypeDef *hfdcan, co
         g_fdcan_tx_error_count++;
         g_fdcan_tx_last_error_id = id;
     }
+    taskEXIT_CRITICAL();
     return status;
 }
 
@@ -375,16 +382,16 @@ void CAN_cmd_yaw(FDCAN_HandleTypeDef *hfdcan, int16_t voltage)
     fdcan_send(CAN1_YAW_TX_ID, hfdcan, data);
 }
 
-void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *hfdcan, uint32_t id)
+HAL_StatusTypeDef CAN_cmd_dm_enable(FDCAN_HandleTypeDef *hfdcan, uint32_t id)
 {
     const uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC};
-    fdcan_send(id, hfdcan, data);
+    return fdcan_send(id, hfdcan, data);
 }
 
-void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *hfdcan, uint32_t id)
+HAL_StatusTypeDef CAN_cmd_dm_disable(FDCAN_HandleTypeDef *hfdcan, uint32_t id)
 {
     const uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFD};
-    fdcan_send(id, hfdcan, data);
+    return fdcan_send(id, hfdcan, data);
 }
 
 void CAN_cmd_dm_clear_error(FDCAN_HandleTypeDef *hfdcan, uint32_t id)
@@ -418,7 +425,9 @@ void CAN_retry_loader_position(void)
 
 uint8_t CAN_get_loader_position(fp32 *position)
 {
-    if(!loader_position_ready || !loader_feedback_ready)
+    if(!loader_position_ready || !loader_feedback_ready ||
+       shooter_motor[0].init_flag != 0u || shooter_motor[0].ERR != 0u ||
+       !isfinite(loader_full_position))
         return 0u;
     *position = loader_full_position;
     return 1u;

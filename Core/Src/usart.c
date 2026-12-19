@@ -328,8 +328,8 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
 
     __HAL_RCC_GPIOB_CLK_ENABLE();
     /**UART4 GPIO Configuration
-    PB9     ------> UART4_TX
     PB8     ------> UART4_RX
+    PB9     ------> UART4_TX
     */
     GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_9;
     GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
@@ -691,7 +691,7 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     hdma_usart10_tx.Init.Mode = DMA_NORMAL;
     hdma_usart10_tx.Init.Priority = DMA_PRIORITY_LOW;
     hdma_usart10_tx.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
-    if(HAL_DMA_Init(&hdma_usart10_tx) != HAL_OK)
+    if (HAL_DMA_Init(&hdma_usart10_tx) != HAL_OK)
     {
       Error_Handler();
     }
@@ -719,8 +719,8 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
     __HAL_RCC_UART4_CLK_DISABLE();
 
     /**UART4 GPIO Configuration
-    PB9     ------> UART4_TX
     PB8     ------> UART4_RX
+    PB9     ------> UART4_TX
     */
     HAL_GPIO_DeInit(GPIOB, GPIO_PIN_8|GPIO_PIN_9);
 

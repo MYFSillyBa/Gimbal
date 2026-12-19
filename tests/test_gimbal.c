@@ -40,8 +40,12 @@ void SendData_PC(void) { pc_sends++; }
 motor_measure_t *get_Gimbal_pitch_motor_measure_point(void) { return &gimbal_motor[0]; }
 motor_measure_t *get_Gimbal_yaw_motor_measure_point(void) { return &gimbal_motor[1]; }
 motor_measure_t *get_Gimbal_fold_motor_measure_point(void) { return &gimbal_motor[2]; }
-void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id) { disables++; CHECK(h->Instance!=FDCAN1,"Yaw stop uses zero voltage"); }
-void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id) { enables++; CHECK(h->Instance!=FDCAN1,"GM6020 needs no DM enable command"); }
+HAL_StatusTypeDef CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id) { disables++; CHECK(h->Instance!=FDCAN1,"Yaw stop uses zero voltage");
+    return HAL_OK;
+}
+HAL_StatusTypeDef CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id) { enables++; CHECK(h->Instance!=FDCAN1,"GM6020 needs no DM enable command");
+    return HAL_OK;
+}
 void CAN_cmd_dm_clear_error(FDCAN_HandleTypeDef *h,uint32_t id) {}
 void CAN_cmd_dm_mit_current(FDCAN_HandleTypeDef *h,uint32_t id,float t) { commands++; CHECK(h->Instance!=FDCAN1, "Yaw never receives a DM torque command"); }
 void CAN_cmd_yaw(FDCAN_HandleTypeDef *h,int16_t v) { commands++; last_yaw_voltage=v; CHECK(h->Instance==FDCAN1,"Yaw voltage stays on CAN1"); }

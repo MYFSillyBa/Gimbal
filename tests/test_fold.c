@@ -32,8 +32,12 @@ void SendData_PC(void){}
 motor_measure_t *get_Gimbal_pitch_motor_measure_point(void){return &gimbal_motor[0];}
 motor_measure_t *get_Gimbal_yaw_motor_measure_point(void){return &gimbal_motor[1];}
 motor_measure_t *get_Gimbal_fold_motor_measure_point(void){return &gimbal_motor[2];}
-void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id){(void)h;if(id==3)fold_disables++;}
-void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id){(void)h;if(id==3)fold_enables++;}
+HAL_StatusTypeDef CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id){(void)h;if(id==3)fold_disables++;
+    return HAL_OK;
+}
+HAL_StatusTypeDef CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id){(void)h;if(id==3)fold_enables++;
+    return HAL_OK;
+}
 void CAN_cmd_dm_clear_error(FDCAN_HandleTypeDef *h,uint32_t id){(void)h;(void)id;}
 void CAN_cmd_yaw(FDCAN_HandleTypeDef *h,int16_t v){(void)h;(void)v;}
 void CAN_cmd_dm_mit_current(FDCAN_HandleTypeDef *h,uint32_t id,fp32 t){(void)h;(void)id;(void)t;}

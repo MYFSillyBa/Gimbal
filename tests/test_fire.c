@@ -15,6 +15,7 @@ static uint8_t loader_feedback_available=1u; /*模拟电机能否返回查询和
 static fp32 loader_read_position; /*模拟完整位置寄存器查询应答*/
 static unsigned home_starts; /*实际进入回零运动的次数*/
 static int16_t right_command, left_command; /*捕获的摩擦轮电流指令*/
+volatile uint32_t loader_feedback_sequence;
 motor_measure_t shooter_motor[3]; /*模拟三台发射电机反馈*/
 BTB_Message_struct BTB_Message; /*模拟裁判和底盘状态*/
 PC_Data_t PC_data; /*模拟视觉状态*/
@@ -50,15 +51,18 @@ void Gimbal_RequestLeft90Toggle(void) {}
 motor_measure_t *get_Shooter_loader_motor_measure_point(void) { return &shooter_motor[0]; }
 motor_measure_t *get_Shooter_right_motor_measure_point(void) { return &shooter_motor[1]; }
 motor_measure_t *get_Shooter_left_motor_measure_point(void) { return &shooter_motor[2]; }
-void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id)
+HAL_StatusTypeDef CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id)
 {
     CHECK(h==&hfdcan1 && id==0x105u,"loader enable uses CAN1 position-speed mode");
     shooter_motor[0].ERR=1u;
+    loader_feedback_sequence++;
+    return HAL_OK;
 }
-void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id)
+HAL_StatusTypeDef CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id)
 {
     CHECK(h==&hfdcan1 && id==0x105u,"loader disable uses CAN1 position-speed mode");
     shooter_motor[0].ERR=0u;
+    return HAL_OK;
 }
 void CAN_cmd_dm_pos_speed(FDCAN_HandleTypeDef *h,uint32_t id,float p,float v)
 {

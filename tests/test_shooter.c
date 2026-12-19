@@ -18,6 +18,7 @@ static unsigned position_reads; /*完整位置查询次数*/
 static unsigned dropped_reads; /*模拟完整位置应答丢失次数*/
 static uint8_t read_ready; /*完整位置应答已经到达*/
 static uint8_t command_valid; /*已收到位置指令*/
+volatile uint32_t loader_feedback_sequence;
 motor_measure_t shooter_motor[3];
 Main_Control_t Main_Control;
 BTB_Message_struct BTB_Message;
@@ -40,10 +41,28 @@ void CAN_cmd_dm_pos_speed(FDCAN_HandleTypeDef *h,uint32_t id,float p,float v)
     loader_positions_sent++;
     loader_target=p; loader_speed_limit=v; command_valid=1u;
 }
-void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id)
-{ (void)h; if(id != CAN1_DM_LOADER_TX_ID) { printf("FAIL: position-speed enable id 0x%lX\n",(unsigned long)id); failures++; } loader_enable++; shooter_motor[0].ERR=1u; shooter_motor[0].init_flag=0u; }
-void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id)
-{ (void)h; if(id != CAN1_DM_LOADER_TX_ID) { printf("FAIL: position-speed disable id 0x%lX\n",(unsigned long)id); failures++; } loader_disable++; shooter_motor[0].ERR=0u; command_valid=0u; }
+static uint8_t reject_enable_request;
+static uint8_t withhold_enable_feedback;
+
+HAL_StatusTypeDef CAN_cmd_dm_enable(FDCAN_HandleTypeDef *h,uint32_t id)
+{
+    (void)h;
+    if(id != CAN1_DM_LOADER_TX_ID) { printf("FAIL: position-speed enable id 0x%lX\n",(unsigned long)id); failures++; }
+    loader_enable++;
+    if(reject_enable_request)
+        return HAL_ERROR;
+    if(!withhold_enable_feedback)
+    {
+        shooter_motor[0].ERR=1u;
+        shooter_motor[0].init_flag=0u;
+        loader_feedback_sequence++;
+    }
+    return HAL_OK;
+}
+HAL_StatusTypeDef CAN_cmd_dm_disable(FDCAN_HandleTypeDef *h,uint32_t id)
+{ (void)h; if(id != CAN1_DM_LOADER_TX_ID) { printf("FAIL: position-speed disable id 0x%lX\n",(unsigned long)id); failures++; } loader_disable++; shooter_motor[0].ERR=0u; command_valid=0u;
+    return HAL_OK;
+}
 void CAN_cmd_friction(FDCAN_HandleTypeDef *h,int16_t r,int16_t l)
 { (void)h; right_command=r; left_command=l; }
 void Vofa_Send4Float(float a,float b,float c,float d) {}

@@ -4,7 +4,8 @@
 
 __attribute__((section(".AXI_SRAM"), aligned(32)))
 static uint8_t vofa_tx_buf[32]; /* DMA 发送缓冲区，独占一个缓存行 */
-static uint8_t vofa_rx_buf[VOFA_RX_BUF_NUM];
+__attribute__((section(".AXI_SRAM"), aligned(32)))
+static uint8_t vofa_rx_buf[VOFA_RX_BUF_NUM]; /* RX DMA 缓冲区，避免放入 DTCM */
 volatile uint32_t g_vofa_rx_count;   /* 已收到的 VOFA 帧数 */
 volatile uint16_t g_vofa_last_len;   /* 最近一帧长度 */
 volatile uint8_t  g_vofa_last_frame[VOFA_RX_BUF_NUM]; /* 最近一帧原始数据 */
@@ -14,6 +15,7 @@ void Vofa_Init(void)
 {
     g_vofa_rx_count = 0u;
     g_vofa_last_len = 0u;
+    SCB_InvalidateDCache_by_Addr(vofa_rx_buf, sizeof(vofa_rx_buf));
     (void)HAL_UARTEx_ReceiveToIdle_DMA(&huart10, vofa_rx_buf, VOFA_RX_BUF_NUM);
 }
 
@@ -31,12 +33,14 @@ void Vofa_RxCallback(const uint8_t *buf, uint16_t len)
     g_vofa_last_len = copy;
     if(buf != NULL && copy > 0u)
     {
+        SCB_InvalidateDCache_by_Addr(vofa_rx_buf, sizeof(vofa_rx_buf));
         memcpy((void *)g_vofa_last_frame, buf, copy);
     }
     g_vofa_rx_count++;
 
     if(huart10.RxState != HAL_UART_STATE_BUSY_RX)
     {
+        SCB_InvalidateDCache_by_Addr(vofa_rx_buf, sizeof(vofa_rx_buf));
         (void)HAL_UARTEx_ReceiveToIdle_DMA(&huart10, vofa_rx_buf, VOFA_RX_BUF_NUM);
     }
 }

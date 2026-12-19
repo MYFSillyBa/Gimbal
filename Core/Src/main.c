@@ -102,11 +102,11 @@ int main(void)
   MX_FDCAN2_Init();
   MX_FDCAN3_Init();
   MX_USART6_UART_Init();
-  MX_USART10_UART_Init();
   MX_USART1_UART_Init();
   MX_UART8_Init();
   MX_USART2_UART_Init();
   MX_UART4_Init();
+  MX_USART10_UART_Init();
   /* USER CODE BEGIN 2 */
   IMU_control_init();   
   DBus_Control_init();

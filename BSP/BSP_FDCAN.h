@@ -144,6 +144,7 @@ extern volatile uint32_t g_fdcan_tx_ok_count;
 extern volatile uint32_t g_fdcan_tx_error_count;
 extern volatile uint32_t g_fdcan_tx_last_error_id;
 extern volatile HAL_StatusTypeDef g_fdcan_tx_last_status;
+extern volatile uint32_t loader_feedback_sequence;
 extern BTB_Message_struct BTB_Message;
 extern motor_measure_t gimbal_motor[3]; /*0 Pitch，1 Yaw，2 折叠*/
 extern motor_measure_t shooter_motor[3];
@@ -155,9 +156,9 @@ void CAN1_BTB_Control(BTB_Message_struct *btb);
 uint8_t BTB_RefereeIsValid(void);
 void CAN1_BTB_EncoderFeedback(void);
 void CAN1_BTB_UIRefreshRequest(uint8_t refresh_pressed, uint8_t ai_fire_control);
-void CAN_cmd_dm_enable(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
+HAL_StatusTypeDef CAN_cmd_dm_enable(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
 void CAN_cmd_yaw(FDCAN_HandleTypeDef *hfdcan, int16_t voltage); /*GM6020 ID1电压指令，限幅±25000*/
-void CAN_cmd_dm_disable(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
+HAL_StatusTypeDef CAN_cmd_dm_disable(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
 void CAN_cmd_dm_clear_error(FDCAN_HandleTypeDef *hfdcan, uint32_t id);
 void CAN_read_loader_position(void); /*读取拨弹电机0x50完整位置，保留电机原有零点*/
 void CAN_retry_loader_position(void); /*重发本次位置查询，不清除已收到的应答*/
